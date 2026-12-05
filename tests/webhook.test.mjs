@@ -133,6 +133,20 @@ test('원본과 거래가 서로 연결되고 같은 재전송은 한 번만 저
   assert.equal(f.tx.getLastRow(), 2);
 });
 
+test('분해된 한글의 거래 금액과 잔액을 읽고 원본 문구는 보존', () => {
+  const f = fixture();
+  const title = '출금 8,500원'.normalize('NFD');
+  const body = '입출금통장(0000) → 예시\r\n잔액 31,500원'.normalize('NFD');
+  assert.equal(f.send({title, body}).transactionRow, 2);
+  assert.deepEqual(f.tx.rows[1].slice(1, 4), ['출금', 8500, 31500]);
+  assert.equal(f.raw.rows[1][2], title);
+  assert.equal(f.raw.rows[1][4], body);
+  assert.equal(f.send({title, body}).duplicate, true);
+  assert.equal(f.send({title, body: '인증번호 예시'.normalize('NFD')}).ignored, true);
+  assert.equal(f.raw.getLastRow(), 2);
+  assert.equal(f.tx.getLastRow(), 2);
+});
+
 test('인증 실패, 잘못된 날짜·앱, 인증번호, 미리보기는 장부에 쓰지 않음', () => {
   const f = fixture();
   assert.equal(f.send({secret: 'invalid'}).error, 'unauthorized');

@@ -164,7 +164,7 @@ function doPost(e) {
     if (bundleId !== BANK_BUNDLE) return json_({ ok: false, error: 'wrong_app' });
     const receivedAt = parseDate_(payload.receivedAt);
     if (!receivedAt) return json_({ ok: false, error: 'invalid_date' });
-    const combined = [title, subtitle, body].filter(Boolean).join('\n').trim();
+    const combined = [title, subtitle, body].filter(Boolean).join('\n').trim().normalize('NFC');
     if (!combined) return json_({ ok: false, error: 'empty_notification' });
 
     if (/(인증\s*(번호|코드)|일회[용성]\s*(비밀|인증)|OTP|verification code)/i.test(combined)) {
