@@ -15,15 +15,21 @@ class Sheet {
   }
   setName(name) { this.name = name; return this; }
   getLastRow() { return this.rows.length; }
-  getLastColumn() { return Math.max(0, ...this.rows.map(row => row?.length ?? 0)); }
+  getLastColumn() { return this.rows.reduce((max, row) => Math.max(max, row.length), 0); }
+  getMaxColumns() { return 26; }
+  getSheetId() { return 42; }
   setColumnWidth() { return this; }
   setFrozenRows() {}
   getRange(ref, column, height = 1, width = 1) {
     let row = ref;
     if (typeof ref === 'string') {
-      const [, letter, index] = ref.match(/^([A-Z])(\d+)/);
+      const [, letter, index, lastLetter, lastIndex] = ref.match(/^([A-Z])(\d+)(?::([A-Z])(\d*))?$/);
       row = Number(index);
       column = letter.charCodeAt(0) - 64;
+      if (lastLetter) {
+        width = lastLetter.charCodeAt(0) - letter.charCodeAt(0) + 1;
+        height = Math.max(1, (Number(lastIndex) || this.getLastRow()) - row + 1);
+      }
     }
     const read = () => this.rows[row - 1]?.[column - 1] ?? '';
     const write = matrix => {
@@ -96,7 +102,8 @@ function fixture() {
     SpreadsheetApp: {
       getActiveSpreadsheet: () => book, getUi: () => ui, flush() {},
       newDataValidation: () => ({
-        requireValueInList() { return this; }, requireFormulaSatisfied() { return this; },
+        requireValueInList() { return this; }, requireValueInRange() { return this; },
+        requireCheckbox() { return this; }, requireFormulaSatisfied() { return this; },
         requireNumberGreaterThanOrEqualTo() { return this; }, requireDate() { return this; },
         setAllowInvalid() { return this; }, build() { return {}; }
       }),
@@ -121,7 +128,7 @@ function fixture() {
 
 test('빈 시트 설치, 재실행, 토큰 교체', () => {
   const f = fixture();
-  assert.deepEqual(f.book.getSheets().map(s => s.name), ['대시보드','거래내역','원본알림','설정','에이전트 가이드','고정항목','월간계획']);
+  assert.deepEqual(f.book.getSheets().map(s => s.name), ['대시보드','거래내역','원본알림','설정','에이전트 가이드','고정항목','월간계획','결제·수령확인']);
   assert.match(f.book.getSheetByName('대시보드').getRange('B4').getValue(), /^=IF\(/);
   assert.match(f.settings.getRange('B10').getValue(), /MAX\(원본알림!/);
   f.settings.getRange('B2').setValue(100000);
@@ -212,7 +219,7 @@ test('용도가 다른 기존 탭을 발견하면 덮어쓰기 전에 중단', (
 test('이전 설치에 빈 계획표를 추가하고 기존 거래, 예산, 토큰을 보존', () => {
   const f = fixture();
   const sheets = f.book.getSheets();
-  sheets.splice(sheets.findIndex(sheet => sheet.name === '고정항목'), 2);
+  sheets.splice(sheets.findIndex(sheet => sheet.name === '고정항목'), 3);
   const guide = f.book.getSheetByName('에이전트 가이드');
   guide.rows.splice(4);
   guide.getRange('A5:B5').setValues([['사용자 메모', '유지할 내용']]);
@@ -272,4 +279,26 @@ test('다른 용도의 계획표는 그대로 두며, 중단된 계획표 설치
   f.g.setup();
   assert.ok(plan.getRange('A12').getFormula());
   assert.equal(plan.getRange('A1').getValue(), '월간 고정 수입·지출 계획');
+});
+
+test('기존 월간계획에 상태 열을 추가하고 재설치 때 기준월과 확인 이력을 보존', () => {
+  const f = fixture();
+  const plan = f.book.getSheetByName('월간계획');
+  plan.rows[10].splice(7);
+  plan.rows[11].splice(7);
+  plan.getRange('B2').setValue('2030-06-01');
+  const payments = f.book.getSheetByName('결제·수령확인');
+  payments.getRange('A2:F2').setValues([['2030-06-01','여름 회비',true,'','', '본인 확인']]);
+  f.g.setup();
+  f.g.setup();
+  assert.equal(plan.getRange('B2').getValue(), '2030-06-01');
+  assert.equal(plan.getRange('I11').getValue(), '다음 예정일');
+  assert.equal(plan.getRange('H12').getFormula(), f.g.paymentTrackingFormula_());
+  assert.deepEqual(payments.rows[1], ['2030-06-01','여름 회비',true,'','', '본인 확인']);
+  assert.equal(f.tx.getLastRow(), 1);
+  plan.rows[10].splice(7);
+  plan.rows[11].splice(7);
+  plan.getRange('I16').setValue('기존 메모');
+  assert.throws(() => f.g.setup(), /H11:I/);
+  assert.equal(plan.getRange('I16').getValue(), '기존 메모');
 });

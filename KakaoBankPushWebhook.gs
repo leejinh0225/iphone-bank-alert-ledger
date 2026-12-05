@@ -75,6 +75,7 @@ function setup() {
 
 const ITEM_HEADERS = ['항목', '구분', '매월 일자', '월 예정액', '금액 기준', '시작월', '종료월', '메모', '적용월', '외화 통화', '외화 요금'];
 const PLAN_HEADERS = ['예정일', '구분', '항목', '월 예정액', '금액 기준', '외화 요금', '메모'];
+const PAYMENT_HEADERS = ['대상월', '항목', '완료', '실제 결제·수령일', '실제 금액(KRW)', '메모'];
 
 function checkHeader_(ss, name, row, headers) {
   const sheet = ss.getSheetByName(name);
@@ -92,6 +93,16 @@ function setupWorkbook_(ss) {
   }
   checkHeader_(ss, '고정항목', 4, ITEM_HEADERS);
   checkHeader_(ss, '월간계획', 11, PLAN_HEADERS);
+  checkHeader_(ss, '결제·수령확인', 1, PAYMENT_HEADERS);
+  const existingPlan = ss.getSheetByName('월간계획');
+  if (existingPlan && existingPlan.getLastColumn() >= 8 && existingPlan.getLastRow() >= 11) {
+    const tracking = existingPlan.getRange(11, 8, existingPlan.getLastRow() - 10,
+      Math.min(2, existingPlan.getMaxColumns() - 7)).getDisplayValues();
+    const [status, next] = tracking[0];
+    if ((status !== '진행 상태' || next !== '다음 예정일') && tracking.some(row => row.some(Boolean))) {
+      throw new Error('월간계획 H11:I에 기존 값이 있습니다. 다른 위치로 옮긴 뒤 다시 실행하세요.');
+    }
+  }
   let dashboard = ss.getSheetByName('대시보드');
   if (!dashboard) {
     const tabs = ss.getSheets();
@@ -142,6 +153,7 @@ function setupWorkbook_(ss) {
   const guideRows = [
     ['월간계획', '고정항목에서 선택한 달에 적용되는 예정 수입·지출을 확인합니다. 실제 입출금은 거래내역에서 확인하며, 예정 금액을 실적에 중복 합산하지 않습니다.'],
     ['외화 요금', '월간 합계에는 원화 예정액을 사용합니다. 외화 약정액은 참고용이며 실제 원화 청구액과의 차이는 결제 명세에서 확인합니다.'],
+    ['결제·수령 확인', '결제·수령확인에서 대상월과 항목의 완료 표시를 확인합니다. 예정일 경과나 비슷한 금액만으로 결제·수령을 확정하지 않습니다. 확인 기록은 예정액이나 은행 거래에 더하지 않습니다.'],
     ['본인 계좌 이체', '대시보드의 카뱅 입금에는 본인 계좌 간 이체도 포함됩니다. 다른 계좌의 기존 잔액까지 옮길 수 있으므로 이체액만 보고 원래 수입의 금액이나 수령 여부를 확정하지 않습니다.']
   ];
   const labels = guide.getRange(1, 1, guide.getLastRow(), 1).getDisplayValues().flat();
@@ -181,6 +193,54 @@ function setupMonthlyPlan_(ss) {
   if (!plan.getLastRow()) plan.getRange(11, 1, 1, PLAN_HEADERS.length).setValues([PLAN_HEADERS]);
   if (items.getRange('A1').isBlank()) initializeRecurringItems_(items);
   if (plan.getRange('A1').isBlank()) initializePlanView_(plan);
+  const payments = ensureSheet_(ss, '결제·수령확인', PAYMENT_HEADERS);
+  const dateRule = SpreadsheetApp.newDataValidation().requireDate().setAllowInvalid(false).build();
+  payments.getRange('A2:A').setNumberFormat('yyyy-mm').setDataValidation(dateRule);
+  payments.getRange('B2:B').setDataValidation(SpreadsheetApp.newDataValidation()
+    .requireValueInRange(items.getRange('A5:A'), true).setAllowInvalid(false).build());
+  payments.getRange('C2:C').setDataValidation(SpreadsheetApp.newDataValidation().requireCheckbox().build());
+  payments.getRange('D2:D').setNumberFormat('yyyy-mm-dd').setDataValidation(dateRule);
+  payments.getRange('E2:E').setNumberFormat('#,##0"원"');
+  [120, 195, 75, 150, 150, 320].forEach((width, i) => payments.setColumnWidth(i + 1, width));
+  const columns = plan.getMaxColumns();
+  if (columns < 9) plan.insertColumnsAfter(columns, 9 - columns);
+  if (plan.getRange('H11').isBlank()) plan.getRange('H11:I11').setValues([['진행 상태', '다음 예정일']]);
+  if (plan.getRange('H12').isBlank()) plan.getRange('H12').setFormula(paymentTrackingFormula_());
+  plan.getRange('H11:I11').setFontWeight('bold').setBackground('#e8f0f4');
+  plan.getRange('I12:I').setNumberFormat('yyyy-mm-dd');
+  plan.setColumnWidth(8, 155).setColumnWidth(9, 135);
+  if (plan.getRange('A8').isBlank() && plan.getRange('B8').isBlank()) {
+    plan.getRange('A8:B8').setValues([['결제·수령 확인', '="결제 "&COUNTIF(H12:H,"결제 완료")&"/"&COUNTIF(B12:B,"지출")&" · 수령 "&COUNTIF(H12:H,"수령 완료")&"/"&COUNTIF(B12:B,"수입")']]);
+  }
+  if (plan.getRange('C8').isBlank()) {
+    plan.getRange('C8').setFormula('=HYPERLINK("#gid=' + payments.getSheetId() + '","결제·수령 체크하기")');
+  }
+}
+
+// 대상월과 항목명으로 확인 기록을 조회하므로 화면을 정렬해도 다른 항목에 붙지 않습니다.
+function paymentTrackingFormula_() {
+  return `=IFNA(LET(
+    period,EOMONTH($B$2,-1)+1,
+    names,FILTER(C12:C,C12:C<>""),types,FILTER(B12:B,C12:C<>""),due,FILTER(A12:A,C12:C<>""),
+    paidNames,'결제·수령확인'!B2:B,paidDates,'결제·수령확인'!A2:A,checked,'결제·수령확인'!C2:C,
+    states,MAP(names,types,due,LAMBDA(item,kind,bill,
+      IF(SUMPRODUCT((paidNames=item)*(checked=TRUE)*(paidDates>=period)*(paidDates<EDATE(period,1)))>0,IF(kind="수입","수령 완료","결제 완료"),
+        IF(N(bill)<=0,"일자 미정",IF(bill<TODAY(),"예정일 지남 · 미확인",IF(bill=TODAY(),"오늘 예정",IF(kind="수입","수령 예정","결제 예정"))))))),
+    upcoming,MAP(names,types,due,states,LAMBDA(item,kind,bill,state,
+      IF(RIGHT(state,2)<>"완료",IF(N(bill)>0,bill,"일자 미정"),LET(
+        rules,FILTER('고정항목'!C5:I,'고정항목'!A5:A=item,'고정항목'!B5:B=kind,'고정항목'!D5:D<>""),
+        days,CHOOSECOLS(rules,1),starts,CHOOSECOLS(rules,4),ends,CHOOSECOLS(rules,5),allowed,CHOOSECOLS(rules,7),
+        known,IFNA(FILTER(paidDates,paidNames=item,checked=TRUE,ISNUMBER(paidDates)),period),
+        paidMonths,ARRAYFORMULA(EOMONTH(known,-1)+1),
+        horizon,MAX(period,MAX(starts),MAX(paidMonths)),
+        span,12*(YEAR(horizon)-YEAR(period))+MONTH(horizon)-MONTH(period)+12,
+        months,ARRAYFORMULA(DATE(YEAR(period),MONTH(period)+SEQUENCE(span),1)),
+        dayAt,LAMBDA(m,IFNA(N(INDEX(FILTER(days,starts<=EOMONTH(m,0),((ends="")+(ends>=m))>0,
+          ((allowed="")+REGEXMATCH(","&SUBSTITUTE(allowed," ","")&",",","&MONTH(m)&","))>0),1)),-1)),
+        nextMonth,IFNA(INDEX(FILTER(months,MAP(months,LAMBDA(m,AND(ISNA(MATCH(m,paidMonths,0)),dayAt(m)>=0)))),1),0),
+        IF(nextMonth=0,"일정 없음",IF(dayAt(nextMonth)=0,"일자 미정",MIN(nextMonth+dayAt(nextMonth)-1,EOMONTH(nextMonth,0))))
+      )))),
+    HSTACK(states,upcoming)),"")`.replace(/\n\s*/g, '');
 }
 
 function initializeRecurringItems_(items) {
