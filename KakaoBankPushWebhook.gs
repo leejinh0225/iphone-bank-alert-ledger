@@ -21,13 +21,17 @@ const HEADERS = {
   settings: ['설정 항목', '값', '설명']
 };
 
+function monthTotal_(type) {
+  const dates = '거래내역!A2:A';
+  return `SUMIFS(거래내역!C2:C,거래내역!B2:B,"${type}",${dates},">="&EOMONTH(TODAY(),-1)+1,${dates},"<"&EOMONTH(TODAY(),0)+1)`;
+}
+
 function createDashboard_(sheet) {
   const dates = '거래내역!A2:A';
   const types = '거래내역!B2:B';
   const amounts = '거래내역!C2:C';
   const balances = '거래내역!D2:D';
   const flags = '거래내역!L2:L';
-  const monthTotal = type => `SUMIFS(${amounts},${types},"${type}",${dates},">="&EOMONTH(TODAY(),-1)+1,${dates},"<"&EOMONTH(TODAY(),0)+1)`;
   const after = (type, flagOnly) => `SUMIFS(${amounts},${types},"${type}",${dates},">"&cutoff${flagOnly ? ',' + flags + ',"Y"' : ''})`;
   const reported = `XLOOKUP(cutoff,FILTER(${dates},ISNUMBER(${balances})),FILTER(${balances},ISNUMBER(${balances})),NA(),0,-1)`;
   const balance = '=IF(OR(ISNUMBER(설정!B11),AND(ISNUMBER(설정!B3),ISNUMBER(설정!B4))),' +
@@ -36,8 +40,8 @@ function createDashboard_(sheet) {
   sheet.getRange('A1').setValue('카카오뱅크 알림 가계부');
   sheet.getRange('A4:B12').setValues([
     ['현재 잔액 (추정)', balance],
-    ['이번 달 수입', '=' + monthTotal('입금')],
-    ['이번 달 지출', '=' + monthTotal('출금') + '+' + monthTotal('카드') + '-' + monthTotal('취소')],
+    ['이번 달 카뱅 입금', '=' + monthTotal_('입금')],
+    ['이번 달 지출', '=' + monthTotal_('출금') + '+' + monthTotal_('카드') + '-' + monthTotal_('취소')],
     ['남은 예산', '=IF(ISNUMBER(설정!B2),설정!B2-B6,"예산 입력 필요")'],
     ['일평균 지출', '=IFERROR(B6/DAY(TODAY()),0)'],
     ['월말 예상 잔액', '=IF(ISNUMBER(B4),B4-B8*(EOMONTH(TODAY(),0)-TODAY()),"기준 잔액 필요")'],
@@ -53,22 +57,41 @@ function createDashboard_(sheet) {
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('카카오뱅크 수집')
     .addItem('기기 토큰 발급 / 교체', 'issueDeviceToken')
+    .addItem('고정항목 금액순 정렬', 'sortRecurringItems')
     .addToUi();
 }
 
 function setup() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   if (!ss) throw new Error('시트의 확장 프로그램 → Apps Script에서 실행하세요.');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    setupWorkbook_(ss);
+  } finally {
+    try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+  }
+}
+
+const ITEM_HEADERS = ['항목', '구분', '매월 일자', '월 예정액', '금액 기준', '시작월', '종료월', '메모', '적용월', '외화 통화', '외화 요금'];
+const PLAN_HEADERS = ['예정일', '구분', '항목', '월 예정액', '금액 기준', '외화 요금', '메모'];
+
+function checkHeader_(ss, name, row, headers) {
+  const sheet = ss.getSheetByName(name);
+  if (!sheet || !sheet.getLastRow()) return;
+  const actual = sheet.getRange(row, 1, 1, headers.length).getDisplayValues()[0];
+  if (!headers.every((value, i) => value === actual[i])) {
+    throw new Error(name + ' 탭의 열 구성이 다릅니다. 기존 표의 용도와 이름을 확인하세요.');
+  }
+}
+
+function setupWorkbook_(ss) {
   // 같은 이름의 다른 표에 쓰지 않도록 기존 헤더를 먼저 확인합니다.
   for (const [key, name] of Object.entries(SHEET_NAMES)) {
-    const sheet = ss.getSheetByName(name);
-    if (sheet && sheet.getLastRow() > 0) {
-      const header = sheet.getRange(1, 1, 1, HEADERS[key].length).getDisplayValues()[0];
-      if (!HEADERS[key].every((value, i) => value === header[i])) {
-        throw new Error(name + ' 탭의 열 구성이 다릅니다. 새 스프레드시트에서 시작하세요.');
-      }
-    }
+    checkHeader_(ss, name, 1, HEADERS[key]);
   }
+  checkHeader_(ss, '고정항목', 4, ITEM_HEADERS);
+  checkHeader_(ss, '월간계획', 11, PLAN_HEADERS);
   let dashboard = ss.getSheetByName('대시보드');
   if (!dashboard) {
     const tabs = ss.getSheets();
@@ -101,6 +124,10 @@ function setup() {
   tx.getRange('A2:A').setNumberFormat(DATE_FORMAT);
   tx.getRange('C2:D').setNumberFormat('#,##0');
   if (!dashboard.getLastRow()) createDashboard_(dashboard);
+  if (dashboard.getRange('A5').getValue() === '이번 달 수입' &&
+      dashboard.getRange('B5').getFormula() === '=' + monthTotal_('입금')) {
+    dashboard.getRange('A5').setValue('이번 달 카뱅 입금');
+  }
   const guide = ss.getSheetByName('에이전트 가이드') || ss.insertSheet('에이전트 가이드');
   if (!guide.getLastRow()) {
     guide.getRange(1, 1, 4, 2).setValues([
@@ -111,7 +138,93 @@ function setup() {
     ]);
     guide.setColumnWidth(1, 165).setColumnWidth(2, 560);
   }
+  setupMonthlyPlan_(ss);
+  const guideRows = [
+    ['월간계획', '고정항목에서 선택한 달에 적용되는 예정 수입·지출을 확인합니다. 실제 입출금은 거래내역에서 확인하며, 예정 금액을 실적에 중복 합산하지 않습니다.'],
+    ['외화 요금', '월간 합계에는 원화 예정액을 사용합니다. 외화 약정액은 참고용이며 실제 원화 청구액과의 차이는 결제 명세에서 확인합니다.'],
+    ['본인 계좌 이체', '대시보드의 카뱅 입금에는 본인 계좌 간 이체도 포함됩니다. 다른 계좌의 기존 잔액까지 옮길 수 있으므로 이체액만 보고 원래 수입의 금액이나 수령 여부를 확정하지 않습니다.']
+  ];
+  const labels = guide.getRange(1, 1, guide.getLastRow(), 1).getDisplayValues().flat();
+  const missing = guideRows.filter(([label]) => !labels.includes(label));
+  if (missing.length) guide.getRange(guide.getLastRow() + 1, 1, missing.length, 2).setValues(missing).setWrap(true);
   PropertiesService.getScriptProperties().setProperty('SPREADSHEET_ID', ss.getId());
+}
+
+function sortRecurringItems() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  checkHeader_(ss, '고정항목', 4, ITEM_HEADERS);
+  const sheet = ss.getSheetByName('고정항목');
+  if (!sheet || sheet.getLastRow() < 6) return;
+  sheet.getRange(5, 1, sheet.getLastRow() - 4, sheet.getLastColumn()).sort([
+    {column: 2, ascending: true}, {column: 4, ascending: false}, {column: 1, ascending: true}
+  ]);
+}
+
+// 입력은 고정항목에만 두고, 월간계획은 기준월에 맞는 행을 펼쳐 표시합니다.
+function monthlyScheduleFormula_() {
+  return `=IFNA(LET(
+    monthstart,EOMONTH($B$2,-1)+1,monthend,EOMONTH(monthstart,0),months,'고정항목'!I5:I,
+    items,FILTER('고정항목'!A5:K,'고정항목'!A5:A<>"",'고정항목'!D5:D<>"",
+      '고정항목'!F5:F<=monthend,(('고정항목'!G5:G="")+('고정항목'!G5:G>=monthstart))>0,
+      ((months="")+REGEXMATCH(","&SUBSTITUTE(months," ","")&",",","&MONTH(monthstart)&","))>0),
+    days,CHOOSECOLS(items,3),due,ARRAYFORMULA(IF(ISNUMBER(days),IF(days>DAY(monthend),monthend,monthstart+days-1),"일자 미정")),
+    currency,CHOOSECOLS(items,10),charge,CHOOSECOLS(items,11),
+    foreignfee,ARRAYFORMULA(IF(currency="","",currency&" "&IF(MOD(charge,1)=0,TEXT(charge,"#,##0"),TEXT(charge,"#,##0.00")))),
+    SORT(HSTACK(due,CHOOSECOLS(items,2,1,4,5),foreignfee,CHOOSECOLS(items,8)),2,TRUE,4,FALSE,3,TRUE)),"")`.replace(/\n\s*/g, '');
+}
+
+function setupMonthlyPlan_(ss) {
+  const items = ss.getSheetByName('고정항목') || ss.insertSheet('고정항목');
+  const plan = ss.getSheetByName('월간계획') || ss.insertSheet('월간계획');
+  // 헤더를 먼저 기록하면 설치가 중단돼도 다음 실행에서 같은 탭을 이어서 구성할 수 있습니다.
+  if (!items.getLastRow()) items.getRange(4, 1, 1, ITEM_HEADERS.length).setValues([ITEM_HEADERS]);
+  if (!plan.getLastRow()) plan.getRange(11, 1, 1, PLAN_HEADERS.length).setValues([PLAN_HEADERS]);
+  if (items.getRange('A1').isBlank()) initializeRecurringItems_(items);
+  if (plan.getRange('A1').isBlank()) initializePlanView_(plan);
+}
+
+function initializeRecurringItems_(items) {
+  items.getRange('A2:A3').setValues([
+    ['항목을 입력한 뒤 시트 메뉴의 고정항목 금액순 정렬을 사용할 수 있습니다.'],
+    ['적용월은 매월이면 비우고, 특정 달에만 적용하면 월 번호를 쉼표로 구분해 입력하세요.']
+  ]);
+  items.setFrozenRows(4);
+  const list = values => SpreadsheetApp.newDataValidation().requireValueInList(values, true).setAllowInvalid(false).build();
+  items.getRange('B5:B').setDataValidation(list(['수입', '지출']));
+  items.getRange('E5:E').setDataValidation(list(['고정', '환율 연동', '변동 예상']));
+  items.getRange('C5:C').setDataValidation(SpreadsheetApp.newDataValidation()
+    .requireFormulaSatisfied('=OR(C5="",AND(ISNUMBER(C5),C5=INT(C5),C5>=1,C5<=31))').setAllowInvalid(false).build());
+  items.getRange('D5:D').setDataValidation(SpreadsheetApp.newDataValidation()
+    .requireNumberGreaterThanOrEqualTo(0).setAllowInvalid(false).build()).setNumberFormat('#,##0"원"');
+  const dateRule = SpreadsheetApp.newDataValidation().requireDate().setAllowInvalid(false).build();
+  items.getRange('F5:G').setDataValidation(dateRule).setNumberFormat('yyyy-mm');
+  items.getRange('I5:I').setNumberFormat('@');
+  items.getRange('K5:K').setDataValidation(SpreadsheetApp.newDataValidation()
+    .requireNumberGreaterThanOrEqualTo(0).setAllowInvalid(false).build()).setNumberFormat('#,##0.00');
+  [190, 80, 85, 120, 110, 95, 95, 300, 170, 85, 110].forEach((width, i) => items.setColumnWidth(i + 1, width));
+  items.getRange('A4:K4').setFontWeight('bold').setBackground('#e8f0f4');
+  items.getRange('A1').setValue('월 고정 수입·지출');
+}
+
+function initializePlanView_(plan) {
+  plan.getRange('A2').setValue('계획 기준월');
+  if (plan.getRange('B2').isBlank()) plan.getRange('B2').setFormula('=EOMONTH(TODAY(),-1)+1');
+  plan.getRange('B2').setNumberFormat('yyyy-mm').setDataValidation(
+    SpreadsheetApp.newDataValidation().requireDate().setAllowInvalid(false).build());
+  plan.getRange('A4:B7').setValues([
+    ['예정 수입', '=SUMIF(B12:B,"수입",D12:D)'],
+    ['예정 지출', '=SUMIF(B12:B,"지출",D12:D)'],
+    ['고정 지출 후 잔여액', '=B4-B5'],
+    ['환율 연동 지출', '=SUMIFS(D12:D,B12:B,"지출",E12:E,"환율 연동")']
+  ]);
+  plan.getRange('A9').setValue('실제 입출금은 거래내역에서 확인하세요. 본인 계좌 간 이체는 수입과 구분합니다.');
+  plan.getRange('A12').setFormula(monthlyScheduleFormula_());
+  plan.getRange('A12:A').setNumberFormat('m"월 "d"일"');
+  plan.getRange('B4:B7').setNumberFormat('#,##0"원"');
+  plan.getRange('D12:D').setNumberFormat('#,##0"원"');
+  [150, 120, 200, 120, 110, 130, 300].forEach((width, i) => plan.setColumnWidth(i + 1, width));
+  plan.getRange('A11:G11').setFontWeight('bold').setBackground('#e8f0f4');
+  plan.getRange('A1').setValue('월간 고정 수입·지출 계획');
 }
 
 function issueDeviceToken() {

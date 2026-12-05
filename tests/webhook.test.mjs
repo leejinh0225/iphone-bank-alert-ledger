@@ -15,9 +15,10 @@ class Sheet {
   }
   setName(name) { this.name = name; return this; }
   getLastRow() { return this.rows.length; }
+  getLastColumn() { return Math.max(0, ...this.rows.map(row => row?.length ?? 0)); }
   setColumnWidth() { return this; }
   setFrozenRows() {}
-  getRange(ref, column) {
+  getRange(ref, column, height = 1, width = 1) {
     let row = ref;
     if (typeof ref === 'string') {
       const [, letter, index] = ref.match(/^([A-Z])(\d+)/);
@@ -35,13 +36,21 @@ class Sheet {
         cells.forEach((value, j) => { target[column - 1 + j] = value; });
       });
     };
-    return {
+    const range = {
       getValue: read,
-      getDisplayValues: () => [this.rows[row - 1] ?? []],
-      setValue: value => write([[value]]),
-      setFormula: value => write([[value]]),
-      setValues: write,
-      setNumberFormat() {},
+      isBlank: () => read() === '',
+      getFormula: () => typeof read() === 'string' && read().startsWith('=') ? read() : '',
+      getDisplayValues: () => Array.from({length: height}, (_, i) =>
+        Array.from({length: width}, (_, j) => String(this.rows[row - 1 + i]?.[column - 1 + j] ?? ''))),
+      setValue: value => range.setValues([[value]]),
+      setFormula: value => range.setValue(value),
+      setValues(matrix) { write(matrix); return this; },
+      setNumberFormat() { return this; },
+      setDataValidation() { return this; },
+      setFontWeight() { return this; },
+      setBackground() { return this; },
+      setWrap() { return this; },
+      sort: specs => { this.sortRequest = {row, column, height, width, specs}; },
       createTextFinder: key => ({
         matchEntireCell() { return this; },
         findNext: () => {
@@ -50,6 +59,7 @@ class Sheet {
         }
       })
     };
+    return range;
   }
 }
 
@@ -85,6 +95,11 @@ function fixture() {
     }) },
     SpreadsheetApp: {
       getActiveSpreadsheet: () => book, getUi: () => ui, flush() {},
+      newDataValidation: () => ({
+        requireValueInList() { return this; }, requireFormulaSatisfied() { return this; },
+        requireNumberGreaterThanOrEqualTo() { return this; }, requireDate() { return this; },
+        setAllowInvalid() { return this; }, build() { return {}; }
+      }),
       openById(id) { assert.equal(id, book.getId()); return book; }
     }
   });
@@ -106,7 +121,7 @@ function fixture() {
 
 test('빈 시트 설치, 재실행, 토큰 교체', () => {
   const f = fixture();
-  assert.deepEqual(f.book.getSheets().map(s => s.name), ['대시보드','거래내역','원본알림','설정','에이전트 가이드']);
+  assert.deepEqual(f.book.getSheets().map(s => s.name), ['대시보드','거래내역','원본알림','설정','에이전트 가이드','고정항목','월간계획']);
   assert.match(f.book.getSheetByName('대시보드').getRange('B4').getValue(), /^=IF\(/);
   assert.match(f.settings.getRange('B10').getValue(), /MAX\(원본알림!/);
   f.settings.getRange('B2').setValue(100000);
@@ -192,4 +207,69 @@ test('용도가 다른 기존 탭을 발견하면 덮어쓰기 전에 중단', (
   f.raw.getRange('A1').setValue('다른 표');
   assert.throws(() => f.g.setup(), /열 구성이 다릅니다/);
   assert.equal(f.raw.getRange('A1').getValue(), '다른 표');
+});
+
+test('이전 설치에 빈 계획표를 추가하고 기존 거래, 예산, 토큰을 보존', () => {
+  const f = fixture();
+  const sheets = f.book.getSheets();
+  sheets.splice(sheets.findIndex(sheet => sheet.name === '고정항목'), 2);
+  const guide = f.book.getSheetByName('에이전트 가이드');
+  guide.rows.splice(4);
+  guide.getRange('A5:B5').setValues([['사용자 메모', '유지할 내용']]);
+  const dashboard = f.book.getSheetByName('대시보드');
+  dashboard.getRange('A5').setValue('이번 달 수입');
+  f.settings.getRange('B2').setValue(250000);
+  assert.equal(f.send().transactionRow, 2);
+
+  f.g.setup();
+  const items = f.book.getSheetByName('고정항목');
+  const plan = f.book.getSheetByName('월간계획');
+  assert.equal(items.getLastRow(), 4);
+  assert.equal(items.getRange('K4').getValue(), '외화 요금');
+  assert.match(plan.getRange('A12').getFormula(), /SORT\(HSTACK/);
+  assert.equal(plan.getRange('B6').getFormula(), '=B4-B5');
+  assert.equal(dashboard.getRange('A5').getValue(), '이번 달 카뱅 입금');
+  assert.equal(f.send().duplicate, true);
+  assert.equal(f.settings.getRange('B2').getValue(), 250000);
+  assert.equal(guide.getRange('B5').getValue(), '유지할 내용');
+
+  items.getRange('A5:K5').setValues([['분기 회비', '지출', 31, 9000, '환율 연동', '', '', '', '2,5,8,11', 'EUR', 8.5]]);
+  plan.getRange('B2').setValue('2030-02-01');
+  dashboard.getRange('A5').setValue('내 입금');
+  const guideLength = guide.getLastRow();
+  f.g.setup();
+  assert.equal(plan.getRange('B2').getValue(), '2030-02-01');
+  assert.equal(items.getRange('K5').getValue(), 8.5);
+  assert.equal(guide.getLastRow(), guideLength);
+  assert.equal(dashboard.getRange('A5').getValue(), '내 입금');
+  assert.equal(f.tx.getLastRow(), 2);
+});
+
+test('정렬 범위에 추가 메모까지 포함하며 수입·지출, 금액 내림차순, 항목명 순서를 지정', () => {
+  const f = fixture();
+  const items = f.book.getSheetByName('고정항목');
+  items.getRange('A5').setValue('계절 수입');
+  items.getRange('A6').setValue('분기 회비');
+  items.getRange('L6').setValue('별도 메모');
+  f.g.sortRecurringItems();
+  const {row, height, width, specs} = items.sortRequest;
+  assert.deepEqual([row, height, width], [5, 2, 12]);
+  assert.deepEqual(Array.from(specs, s => [s.column, s.ascending]), [[2,true],[4,false],[1,true]]);
+});
+
+test('다른 용도의 계획표는 그대로 두며, 중단된 계획표 설치는 이어서 완료', () => {
+  const f = fixture();
+  const items = f.book.getSheetByName('고정항목');
+  const plan = f.book.getSheetByName('월간계획');
+  items.rows = [];
+  plan.getRange('A11').setValue('다른 용도');
+  assert.throws(() => f.g.setup(), /월간계획 탭의 열 구성이 다릅니다/);
+  assert.equal(items.getLastRow(), 0);
+  plan.rows = [];
+  plan.failAt = '12,1';
+  assert.throws(() => f.g.setup(), /Simulated service interruption/);
+  assert.equal(plan.getRange('A1').isBlank(), true);
+  f.g.setup();
+  assert.ok(plan.getRange('A12').getFormula());
+  assert.equal(plan.getRange('A1').getValue(), '월간 고정 수입·지출 계획');
 });
