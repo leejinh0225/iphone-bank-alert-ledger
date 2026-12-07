@@ -12,15 +12,36 @@ class Sheet {
   constructor(name) {
     this.name = name;
     this.rows = [];
+    this.notes = [];
+    this.maxRows = 1000;
   }
   setName(name) { this.name = name; return this; }
   getLastRow() { return this.rows.length; }
-  getLastColumn() { return this.rows.reduce((max, row) => Math.max(max, row.length), 0); }
+  getLastColumn() { return this.rows.reduce((max, row) => Math.max(max, row?.length ?? 0), 0); }
   getMaxColumns() { return 26; }
-  getMaxRows() { return 1000; }
+  getMaxRows() { return this.maxRows; }
   getSheetId() { return 42; }
   setColumnWidth() { return this; }
   setFrozenRows() {}
+  // Apps Script와 같이 행을 끼우거나 지우면 아래 행의 값과 메모가 함께 이동합니다.
+  insertRowsAfter(after, count) {
+    if (after < this.rows.length) {
+      this.rows.splice(after, 0, ...Array.from({length: count}, () => []));
+      this.notes.splice(after, 0, ...Array.from({length: count}, () => []));
+    }
+    this.maxRows += count;
+    return this;
+  }
+  deleteRow(row) {
+    if (this.failDelete) {
+      this.failDelete = false;
+      throw new Error('Simulated service interruption');
+    }
+    this.rows.splice(row - 1, 1);
+    this.notes.splice(row - 1, 1);
+    this.maxRows -= 1;
+    return this;
+  }
   getRange(ref, column, height = 1, width = 1) {
     let row = ref;
     if (typeof ref === 'string') {
@@ -32,7 +53,12 @@ class Sheet {
         height = Math.max(1, (Number(lastIndex) || this.getLastRow()) - row + 1);
       }
     }
+    if (row < 1 || row + height - 1 > this.maxRows) {
+      throw new Error('The coordinates of the range are outside the dimensions of the sheet.');
+    }
     const read = () => this.rows[row - 1]?.[column - 1] ?? '';
+    const matrix = map => Array.from({length: height}, (_, i) =>
+      Array.from({length: width}, (_, j) => map(this.rows[row - 1 + i]?.[column - 1 + j] ?? '', i, j)));
     const write = matrix => {
       if (this.failAt === row + ',' + column) {
         this.failAt = undefined;
@@ -48,10 +74,10 @@ class Sheet {
       getDataValidation: () => null,
       isBlank: () => read() === '',
       getFormula: () => typeof read() === 'string' && read().startsWith('=') ? read() : '',
-      getValues: () => Array.from({length: height}, (_, i) =>
-        Array.from({length: width}, (_, j) => this.rows[row - 1 + i]?.[column - 1 + j] ?? '')),
-      getDisplayValues: () => Array.from({length: height}, (_, i) =>
-        Array.from({length: width}, (_, j) => String(this.rows[row - 1 + i]?.[column - 1 + j] ?? ''))),
+      getValues: () => matrix(value => value),
+      getDisplayValues: () => matrix(value => String(value)),
+      getFormulas: () => matrix(value => typeof value === 'string' && value.startsWith('=') ? value : ''),
+      getNotes: () => matrix((_, i, j) => this.notes[row - 1 + i]?.[column - 1 + j] ?? ''),
       setValue: value => range.setValues([[value]]),
       setFormula: value => range.setValue(value),
       setValues(matrix) { write(matrix); return this; },
@@ -263,7 +289,7 @@ test('이전 설치에 빈 계획표를 추가하고 기존 거래, 예산, 토�
   const sheets = f.book.getSheets();
   sheets.splice(sheets.findIndex(sheet => sheet.name === '고정항목'), 3);
   const guide = f.book.getSheetByName('에이전트 가이드');
-  guide.rows.splice(4);
+  guide.rows = [['항목', '읽는 방법'], ...f.g.legacyAgentGuideRows_().slice(0, 3)];
   guide.getRange('A5:B5').setValues([['사용자 메모', '유지할 내용']]);
   const dashboard = f.book.getSheetByName('대시보드');
   dashboard.getRange('A5').setValue('이번 달 수입');
@@ -280,7 +306,8 @@ test('이전 설치에 빈 계획표를 추가하고 기존 거래, 예산, 토�
   assert.equal(dashboard.getRange('A5').getValue(), '이번 달 카뱅 입금');
   assert.equal(f.send().duplicate, true);
   assert.equal(f.settings.getRange('B2').getValue(), 250000);
-  assert.equal(guide.getRange('B5').getValue(), '유지할 내용');
+  assert.deepEqual(guide.rows.at(-1), ['사용자 메모', '유지할 내용']);
+  assert.equal(guide.getLastRow(), f.g.agentGuideRows_().length + 2);
 
   items.getRange('A5:K5').setValues([['분기 회비', '지출', 31, 9000, '환율 연동', '', '', '', '2,5,8,11', 'EUR', 8.5]]);
   plan.getRange('B2').setValue('2030-02-01');
@@ -354,7 +381,7 @@ test('자동 대조 재설치가 사용자 규칙·직접 지정한 분류·대�
   assert.equal(dash.getRange('B9').getFormula(), f.g.forecastFormula_());
   assert.equal(f.send().ok, true);
   f.tx.getRange('F2').setValue('본인 이체');
-  rules.getRange('A2:F2').setValues([['활동비','다른 계좌','^예시 계좌$',0.2,0.05,'정기 수입']]);
+  rules.getRange('A2:F2').setValues([['예시 수입','다른 계좌','^예시 계좌$',0.2,0.05,'정기 수입']]);
   dash.getRange('B9').setFormula('=B4');
   f.g.setup();
   assert.equal(dash.getRange('B9').getFormula(), '=B4');
@@ -362,4 +389,111 @@ test('자동 대조 재설치가 사용자 규칙·직접 지정한 분류·대�
   assert.equal(f.tx.getRange('F2').getValue(), '본인 이체');
   assert.equal(f.send().duplicate, true);
   assert.equal(match.getRange('F2').getFormula(), f.g.reconciliationLayout_().candidate);
+});
+
+const plain = rows => rows.map(row => Array.from(row ?? [], value => value ?? ''));
+
+test('새 설치의 기본 안내는 출처·범위부터 수집 상태까지 순서대로 넣고 서비스 이름을 쓰지 않음', () => {
+  const f = fixture();
+  const guide = f.book.getSheetByName('에이전트 가이드');
+  const defaults = plain(f.g.agentGuideRows_());
+  assert.deepEqual(plain(guide.rows), [['항목', '읽는 방법'], ...defaults]);
+  const labels = defaults.map(([label]) => label);
+  assert.equal(new Set(labels).size, labels.length);
+  const order = ['자료 출처', '계좌 범위', '거래 실적', '결제·수령 확인', '수집 상태', '확인 대기'].map(label => labels.indexOf(label));
+  assert.deepEqual([...order].sort((a, b) => a - b), order);
+  assert.ok(order.every(index => index >= 0));
+  // 셀 주소(B4, J:K, F열 등)를 뺀 로마자 단어가 없으면 특정 서비스나 별칭이 들어가지 않은 것입니다.
+  const words = defaults.flat().join(' ').match(/[A-Za-z]+/g) ?? [];
+  assert.deepEqual(words.filter(word => !/^[A-L]$/.test(word)), []);
+  const legacyLabels = plain(f.g.legacyAgentGuideRows_()).map(([label]) => label);
+  assert.ok(!labels.some(label => ['현재 잔액', '월별 분석', '확인이 필요한 알림'].includes(label)));
+  assert.ok(legacyLabels.length > 0);
+});
+
+test('이전 기본 안내만 새 안내로 바꾸고 사용자 행의 값·수식·메모와 수정한 기본 행은 보존', () => {
+  const f = fixture();
+  const guide = f.book.getSheetByName('에이전트 가이드');
+  const legacy = plain(f.g.legacyAgentGuideRows_());
+  const [balance, monthly, review, plan, foreign, payment, transfer] = legacy;
+  guide.rows = plain([
+    ['항목', '읽는 방법'], balance, monthly, review,
+    ['사용자 메모', '별도 계좌 안내는 여기에 둡니다.'],
+    plan, foreign, transfer, payment,
+    ['참고 잔액', '=대시보드!B4'],
+    ['결제·수령 확인', '직접 고친 설명'],
+    [...monthly, '옆 칸 메모'],
+    balance
+  ]);
+  guide.notes = [];
+  guide.notes[3] = ['', '셀 메모'];
+  const userRows = [
+    ['사용자 메모', '별도 계좌 안내는 여기에 둡니다.'],
+    ['참고 잔액', '=대시보드!B4'],
+    ['결제·수령 확인', '직접 고친 설명'],
+    [...monthly, '옆 칸 메모']
+  ];
+  const added = plain(f.g.agentGuideRows_()).filter(([label]) => label !== '결제·수령 확인');
+  const expected = [['항목', '읽는 방법'], ...added, review, ...userRows];
+
+  const original = plain(guide.rows);
+  const originalNotes = guide.notes.map(row => [...row ?? []]);
+  for (const stop of ['삽입 값 기록', '이전 행 삭제']) {
+    guide.rows = plain(original);
+    guide.notes = originalNotes.map(row => [...row]);
+    if (stop === '삽입 값 기록') guide.failAt = '2,1';
+    else guide.failDelete = true;
+    assert.throws(() => f.g.setup(), /Simulated service interruption/, stop);
+    f.g.setup();
+    assert.deepEqual(plain(guide.rows), expected, stop);
+  }
+  assert.equal(guide.notes[added.length + 1]?.[1], '셀 메모');
+  f.g.setup();
+  assert.deepEqual(plain(guide.rows), expected);
+
+  guide.rows = plain([['구분', '설명'], balance]);
+  f.g.setup();
+  assert.deepEqual(plain(guide.rows), [['구분', '설명'], balance]);
+});
+
+test('원본 미판독과 대조 확인 대기를 따로 세고 기본 표일 때만 이전 대시보드를 바꿈', () => {
+  const f = fixture();
+  const dash = f.book.getSheetByName('대시보드');
+  assert.deepEqual(plain([dash.rows[10], dash.rows[12]]), [
+    ['원본 미판독 (안내 포함)', f.g.rawReviewFormula_()],
+    ['대조 확인 대기', f.g.matchReviewFormula_()]
+  ]);
+  assert.match(f.g.rawReviewFormula_(), /"거래 패턴 미확인"\)\+COUNTIF\(원본알림!F2:F,"수신"\)$/);
+  assert.match(f.g.matchReviewFormula_(), /^=COUNTIFS\(자동대조!G2:G,"수동 확인"/);
+
+  dash.getRange('A11:B11').setValues([['검토할 원본 알림', '=COUNTIF(원본알림!F2:F, "거래 패턴 미확인")']]);
+  dash.rows.splice(12);
+  f.g.setup();
+  assert.deepEqual(plain([dash.rows[10], dash.rows[12]]), [
+    ['원본 미판독 (안내 포함)', f.g.rawReviewFormula_()],
+    ['대조 확인 대기', f.g.matchReviewFormula_()]
+  ]);
+
+  const custom = '=COUNTIF(원본알림!F2:F,"거래 패턴 미확인")+0';
+  dash.getRange('A11:B11').setValues([['검토할 원본 알림', custom]]);
+  dash.getRange('A13:B13').setValues([['내 지표', '=1']]);
+  f.g.setup();
+  assert.deepEqual(plain([dash.rows[10], dash.rows[12]]), [['검토할 원본 알림', custom], ['내 지표', '=1']]);
+});
+
+test('원본·거래 탭이 마지막 행까지 차면 행을 늘려 계속 기록하고 자동대조 행 수도 맞춤', () => {
+  const f = fixture();
+  const match = f.book.getSheetByName('자동대조');
+  f.raw.maxRows = f.raw.getLastRow();
+  f.tx.maxRows = f.tx.getLastRow();
+  match.maxRows = 1;
+  const result = f.send();
+  assert.equal(result.ok, true);
+  assert.equal(result.transactionRow, 2);
+  assert.ok(f.raw.getMaxRows() >= 2);
+  assert.ok(f.tx.getMaxRows() >= 2);
+  assert.ok(match.getMaxRows() >= f.tx.getMaxRows());
+  assert.equal(f.send().duplicate, true);
+  assert.equal(f.raw.getLastRow(), 2);
+  assert.equal(f.tx.getLastRow(), 2);
 });
