@@ -77,6 +77,8 @@ function setup() {
 const ITEM_HEADERS = ['항목', '구분', '매월 일자', '월 예정액', '금액 기준', '시작월', '종료월', '메모', '적용월', '외화 통화', '외화 요금'];
 const PLAN_HEADERS = ['예정일', '구분', '항목', '월 예정액', '금액 기준', '외화 요금', '메모'];
 const PAYMENT_HEADERS = ['대상월', '항목', '완료', '실제 결제·수령일', '실제 금액(KRW)', '메모'];
+const RULE_HEADERS = ['항목', '반영 계좌', '거래처 정규식', '하한 허용률', '상한 허용률', '합산 수입 그룹'];
+const MATCH_HEADERS = ['거래시각', '유형', '금액', '거래처', '원래 분류', '대조 후보', '확인 결과', '소비 집계'];
 
 function checkHeader_(ss, name, row, headers) {
   const sheet = ss.getSheetByName(name);
@@ -95,6 +97,8 @@ function setupWorkbook_(ss) {
   checkHeader_(ss, '고정항목', 4, ITEM_HEADERS);
   checkHeader_(ss, '월간계획', 11, PLAN_HEADERS);
   checkHeader_(ss, '결제·수령확인', 1, PAYMENT_HEADERS);
+  checkHeader_(ss, '대조규칙', 1, RULE_HEADERS);
+  checkHeader_(ss, '자동대조', 1, MATCH_HEADERS);
   const existingPlan = ss.getSheetByName('월간계획');
   if (existingPlan && existingPlan.getLastColumn() >= 8 && existingPlan.getLastRow() >= 11) {
     const tracking = existingPlan.getRange(11, 8, existingPlan.getLastRow() - 10,
@@ -150,7 +154,10 @@ function setupWorkbook_(ss) {
     ]);
     guide.setColumnWidth(1, 165).setColumnWidth(2, 560);
   }
+  ensureSheet_(ss, '대조규칙', RULE_HEADERS);
+  ensureSheet_(ss, '자동대조', MATCH_HEADERS);
   setupMonthlyPlan_(ss);
+  setupReconciliation_(ss, dashboard);
   const guideRows = [
     ['월간계획', '고정항목에서 선택한 달에 적용되는 예정 수입·지출을 확인합니다. 실제 입출금은 거래내역에서 확인하며, 예정 금액을 실적에 중복 합산하지 않습니다.'],
     ['외화 요금', '월간 합계에는 원화 예정액을 사용합니다. 외화 약정액은 참고용이며 실제 원화 청구액과의 차이는 결제 명세에서 확인합니다.'],
@@ -171,6 +178,116 @@ function sortRecurringItems() {
   sheet.getRange(5, 1, sheet.getLastRow() - 4, sheet.getLastColumn()).sort([
     {column: 2, ascending: true}, {column: 4, ascending: false}, {column: 1, ascending: true}
   ]);
+}
+
+// 원본 표의 행 번호는 웹훅의 재전송 처리에 사용합니다. 계산 배열은 별도 탭에 둡니다.
+function reconciliationLayout_() {
+  const formula = s => s.replace(/\n\s*/g, '');
+  const tx = '=IFNA(FILTER(CHOOSECOLS(거래내역!A2:F,1,2,3,5,6),ISNUMBER(거래내역!A2:A)),"")';
+  const candidate = formula(`=IFNA(LET(
+    dates,FILTER(A2:A,ISNUMBER(A2:A)),rowCount,ROWS(dates),
+    items,IFNA(FILTER(고정항목!A5:I,고정항목!A5:A<>""),{"","","","","","","","",""}),
+    names,CHOOSECOLS(items,1),kinds,CHOOSECOLS(items,2),days,CHOOSECOLS(items,3),fees,CHOOSECOLS(items,4),
+    starts,CHOOSECOLS(items,6),ends,CHOOSECOLS(items,7),allowed,CHOOSECOLS(items,9),
+    rules,대조규칙!A2:F,
+    patterns,ARRAYFORMULA(IFNA(VLOOKUP(names,rules,3,FALSE),"")),
+    lower,ARRAYFORMULA(IFNA(VLOOKUP(names,rules,4,FALSE),0)*1),
+    upper,ARRAYFORMULA(IFNA(VLOOKUP(names,rules,5,FALSE),0)*1),
+    groups,ARRAYFORMULA(IFNA(VLOOKUP(names,rules,6,FALSE),"")),
+    MAP(dates,B2:INDEX(B:B,rowCount+1),C2:INDEX(C:C,rowCount+1),D2:INDEX(D:D,rowCount+1),E2:INDEX(E:E,rowCount+1),
+      LAMBDA(stamp,typ,amt,party,tag,IF(OR(tag="중복 제외",tag="수동 확인",party=""),"",LET(
+        first,EOMONTH(stamp,-1)+1,last,EOMONTH(stamp,0),
+        eligible,ARRAYFORMULA((names<>"")*(fees>0)*(starts<=last)*(((ends="")+(ends>=first))>0)*
+          (((allowed="")+REGEXMATCH(","&SUBSTITUTE(allowed," ","")&",",","&MONTH(stamp)&","))>0)*
+          (patterns<>"")*IFERROR(REGEXMATCH(TO_TEXT(party),patterns),FALSE)*
+          IF(typ="입금",kinds="수입",((typ="출금")+(typ="카드")+(typ="취소"))*(kinds="지출")*
+            (((typ="취소")+(days="")+(ABS(DAY(stamp)-IF(days>DAY(last),DAY(last),days))<=3))>0))),
+        hits,ARRAYFORMULA(eligible*(amt>=ROUND(fees*(1-lower),6))*(amt<=ROUND(fees*(1+upper),6))),
+        bundles,IFNA(UNIQUE(FILTER(groups,eligible,groups<>"")),""),
+        combined,MAP(bundles,LAMBDA(grp,IF(OR(grp="",typ<>"입금"),FALSE,LET(
+          parts,ARRAYFORMULA(eligible*(groups=grp)),total,SUMPRODUCT(parts,fees),
+          AND(SUM(parts)>1,amt>=ROUND(total*0.80,6),amt<=ROUND(total*1.10,6)))))),
+        bundleCount,SUMPRODUCT(--combined),
+        IF(bundleCount+SUM(hits)>1,"복수 후보",IF(bundleCount=1,"합산 · "&INDEX(FILTER(bundles,combined),1),IFNA(INDEX(FILTER(names,hits),1),"")))
+      ))))),"")`);
+  const result = formula(`=IFNA(MAP(FILTER(A2:A,ISNUMBER(A2:A)),FILTER(B2:B,ISNUMBER(A2:A)),FILTER(F2:F,ISNUMBER(A2:A)),FILTER(E2:E,ISNUMBER(A2:A)),
+    LAMBDA(stamp,typ,item,tag,IF(item="","",IF(LEFT(item,5)="합산 · ",IF(tag="합산 수령 확인","합산 수령 확인","수동 확인"),IF(item="복수 후보","수동 확인",
+      IF(OR(typ="취소",COUNTIFS(F2:F,SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(item,"~","~~"),"*","~*"),"?","~?"),A2:A,">="&EOMONTH(stamp,-1)+1,A2:A,"<"&EOMONTH(stamp,0)+1)<>1),"수동 확인",
+        IF(typ="입금","수령 추정","결제 확인"))))))),"")`);
+  const spending = formula(`=IFNA(MAP(FILTER(B2:B,ISNUMBER(A2:A)),FILTER(D2:D,ISNUMBER(A2:A)),FILTER(E2:E,ISNUMBER(A2:A)),
+    FILTER(F2:F,ISNUMBER(A2:A)),FILTER(G2:G,ISNUMBER(A2:A)),
+    LAMBDA(typ,party,tag,item,state,IFS(tag="중복 제외","중복 제외",tag="본인 이체","본인 이체",tag="변동 지출",IF(typ="입금","입금","변동 지출"),
+      AND(OR(typ="입금",typ="출금"),party<>"",IFNA(XMATCH(party,대조규칙!G2:G,0),0)>0),"본인 이체",
+      AND(typ="입금",state="수령 추정",IFNA(VLOOKUP(item,대조규칙!A2:B,2,FALSE),"")="다른 계좌"),"본인 이체",typ="입금","입금",
+      OR(tag="고정 지출",state="결제 확인"),"고정 지출",TRUE,"변동 지출"))),"")`);
+  const current = formula(`=IFNA(LET(first,EOMONTH(TODAY(),-1)+1,last,EOMONTH(TODAY(),0),months,고정항목!I5:I,
+    items,FILTER(고정항목!A5:D,고정항목!A5:A<>"",ISNUMBER(고정항목!D5:D),고정항목!F5:F<=last,
+      ((고정항목!G5:G="")+(고정항목!G5:G>=first))>0,
+      ((months="")+REGEXMATCH(","&SUBSTITUTE(months," ","")&",",","&MONTH(first)&","))>0),
+    names,CHOOSECOLS(items,1),kinds,CHOOSECOLS(items,2),
+    accounts,ARRAYFORMULA(IFNA(VLOOKUP(names,대조규칙!A2:B,2,FALSE),"미지정")),
+    state,MAP(names,kinds,LAMBDA(item,kind,LET(key,SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(item,"~","~~"),"*","~*"),"?","~?"),
+      IF(COUNTIFS('결제·수령확인'!A2:A,">="&first,'결제·수령확인'!A2:A,"<"&last+1,'결제·수령확인'!B2:B,key,'결제·수령확인'!C2:C,TRUE),"직접 확인",
+        IF(${groupPaid_('first','last+1')},"직접 확인",IF(COUNTIFS(F2:F,key,G2:G,IF(kind="수입","수령 추정","결제 확인"),A2:A,">="&first,A2:A,"<"&last+1),IF(kind="수입","수령 추정","결제 확인"),"미완료")))))),
+    HSTACK(names,kinds,accounts,CHOOSECOLS(items,4),state)),"")`);
+  const net = group => '=SUMIFS(C2:C,H2:H,"'+group+'",A2:A,">="&EOMONTH(TODAY(),-1)+1,A2:A,"<"&TODAY()+1)-2*SUMIFS(C2:C,H2:H,"'+group+'",B2:B,"취소",A2:A,">="&EOMONTH(TODAY(),-1)+1,A2:A,"<"&TODAY()+1)';
+  const pending = (type, account) => '=SUMIFS(P2:P,N2:N,"'+type+'",O2:O,"'+account+'",Q2:Q,"미완료")';
+  return {tx,candidate,result,spending,current, metrics:[
+    ['이번 달 변동 지출', net('변동 지출')], ['이번 달 고정 지출 실적', net('고정 지출')],
+    ['이번 달 관측 일수', '=IF(COUNTIFS(A2:A,">="&EOMONTH(TODAY(),-1)+1,A2:A,"<"&TODAY()+1),TODAY()-MAX(INT(MIN(A2:A)),EOMONTH(TODAY(),-1)+1)+1,0)'],
+    ['변동 지출 일평균', '=IF(K4>0,MAX(0,K2/K4),"수집 대기")'],
+    ['수집 계좌 남은 수입', pending('수입','수집 계좌')], ['수집 계좌 남은 지출', pending('지출','수집 계좌')],
+    ['다른 계좌 남은 수입', pending('수입','다른 계좌')], ['미지정 계좌 미완료 건수', '=COUNTIFS(M2:M,"<>",O2:O,"<>수집 계좌",O2:O,"<>다른 계좌",Q2:Q,"미완료")']
+  ]};
+}
+
+function setupReconciliation_(ss, dashboard) {
+  const sheet = ss.getSheetByName('자동대조'), rules = ss.getSheetByName('대조규칙');
+  const range = rules.getRange('B2:B');
+  range.setDataValidation(SpreadsheetApp.newDataValidation().requireValueInList(['수집 계좌','다른 계좌'], true).setAllowInvalid(false).build());
+  rules.getRange('D2:E').setNumberFormat('0%');
+  if (rules.getRange('G1').isBlank()) rules.getRange('G1').setValue('본인 계좌 상대방 표기');
+  const ledger = ss.getSheetByName(SHEET_NAMES.transactions);
+  if (sheet.getMaxRows() < ledger.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(), ledger.getMaxRows()-sheet.getMaxRows());
+  const category = ledger.getRange('F2:F');
+  if (!ledger.getRange('F2').getDataValidation()) category.setDataValidation(SpreadsheetApp.newDataValidation()
+    .requireValueInList(['미분류','본인 이체','고정 지출','변동 지출','합산 수령 확인','수동 확인','중복 제외'], true).setAllowInvalid(true).build());
+  const layout = reconciliationLayout_();
+  for (const [address,key] of Object.entries({A2:'tx',F2:'candidate',G2:'result',H2:'spending',M2:'current'})) {
+    if (sheet.getRange(address).isBlank()) sheet.getRange(address).setFormula(layout[key]);
+  }
+  sheet.getRange('J1:K1').setValues([['월말 예측 근거','값']]);
+  sheet.getRange('J2:K9').setValues(layout.metrics);
+  sheet.getRange('M1:Q1').setValues([['이번 달 항목','구분','반영 계좌','예정액','상태']]);
+  sheet.getRange('A2:A').setNumberFormat(DATE_FORMAT);
+  sheet.getRange('C2:C').setNumberFormat('#,##0');
+  sheet.getRange('K2:K9').setNumberFormat('#,##0');
+  sheet.setColumnWidth(1,165).setColumnWidth(4,170).setColumnWidth(6,155).setColumnWidth(10,195);
+  rules.setColumnWidth(1,175).setColumnWidth(3,240).setColumnWidth(6,155).setColumnWidth(7,185);
+  const plan = ss.getSheetByName('월간계획'), tracking = plan.getRange('H12');
+  const normalize = s => s.replace(/'([^']+)'!/g,'$1!').replace(/\s+/g,'');
+  // 이전 공개 버전의 기본 수식만 교체합니다. 직접 변경한 수식은 보존합니다.
+  if (sha256_(normalize(tracking.getFormula())) === 'UUhj6pwf9bK3LDjka3Ec7ba6EsVVxtBV0q4SbCvhw04') tracking.setFormula(paymentTrackingFormula_());
+  const summary = plan.getRange('B8');
+  if (summary.getFormula().includes('COUNTIF(H12:H,"결제 완료")') && !summary.getFormula().includes('수령 추정')) {
+    summary.setFormula(summary.getFormula()+'&" · 수령 추정 "&COUNTIF(H12:H,"수령 추정")');
+  }
+  const oldSpend = '='+monthTotal_('출금')+'+'+monthTotal_('카드')+'-'+monthTotal_('취소');
+  const oldForecast = '=IF(ISNUMBER(B4),B4-B8*(EOMONTH(TODAY(),0)-TODAY()),"기준 잔액 필요")';
+  if (normalize(dashboard.getRange('B6').getFormula()) === normalize(oldSpend)) dashboard.getRange('B6').setFormula('=자동대조!K2+자동대조!K3');
+  if (normalize(dashboard.getRange('B9').getFormula()) === normalize(oldForecast)) dashboard.getRange('B9').setFormula(forecastFormula_());
+}
+
+function groupLabel_() {
+  return '"합산 · "&IFNA(VLOOKUP(item,대조규칙!A2:F,6,FALSE),"")';
+}
+
+function groupPaid_(start, end) {
+  return 'AND(kind="수입",COUNTIFS(자동대조!G2:G,"합산 수령 확인",자동대조!F2:F,'+groupLabel_()+',자동대조!A2:A,">="&'+start+',자동대조!A2:A,"<"&('+end+'))>0)';
+}
+
+function forecastFormula_() {
+  return '=IF(NOT(ISNUMBER(B4)),"기준 잔액 필요",IF(자동대조!K9>0,"고정항목 계좌 확인",IF(ISNUMBER(자동대조!K5),ROUND(B4+자동대조!K6-자동대조!K7-자동대조!K5*(EOMONTH(TODAY(),0)-TODAY()),0),"수집 대기")))';
 }
 
 // 입력은 고정항목에만 두고, 월간계획은 기준월에 맞는 행을 펼쳐 표시합니다.
@@ -225,13 +342,16 @@ function paymentTrackingFormula_() {
     names,FILTER(C12:C,C12:C<>""),types,FILTER(B12:B,C12:C<>""),due,FILTER(A12:A,C12:C<>""),
     paidNames,'결제·수령확인'!B2:B,paidDates,'결제·수령확인'!A2:A,checked,'결제·수령확인'!C2:C,
     states,MAP(names,types,due,LAMBDA(item,kind,bill,
-      IF(SUMPRODUCT((paidNames=item)*(checked=TRUE)*(paidDates>=period)*(paidDates<EDATE(period,1)))>0,IF(kind="수입","수령 완료","결제 완료"),
-        IF(N(bill)<=0,"일자 미정",IF(bill<TODAY(),"예정일 지남 · 미확인",IF(bill=TODAY(),"오늘 예정",IF(kind="수입","수령 예정","결제 예정"))))))),
+      IF(OR(SUMPRODUCT((paidNames=item)*(checked=TRUE)*(paidDates>=period)*(paidDates<EDATE(period,1)))>0,${groupPaid_('period','EDATE(period,1)')}),IF(kind="수입","수령 완료","결제 완료"),
+        IF(SUMPRODUCT((자동대조!F2:F=item)*(자동대조!G2:G=IF(kind="수입","수령 추정","결제 확인"))*(자동대조!A2:A>=period)*(자동대조!A2:A<EDATE(period,1)))>0,IF(kind="수입","수령 추정","결제 완료"),
+          IF(N(bill)<=0,"일자 미정",IF(bill<TODAY(),"예정일 지남 · 미확인",IF(bill=TODAY(),"오늘 예정",IF(kind="수입","수령 예정","결제 예정")))))))),
     upcoming,MAP(names,types,due,states,LAMBDA(item,kind,bill,state,
-      IF(RIGHT(state,2)<>"완료",IF(N(bill)>0,bill,"일자 미정"),LET(
+      IF(AND(RIGHT(state,2)<>"완료",state<>"수령 추정"),IF(N(bill)>0,bill,"일자 미정"),LET(
         rules,FILTER('고정항목'!C5:I,'고정항목'!A5:A=item,'고정항목'!B5:B=kind,'고정항목'!D5:D<>""),
         days,CHOOSECOLS(rules,1),starts,CHOOSECOLS(rules,4),ends,CHOOSECOLS(rules,5),allowed,CHOOSECOLS(rules,7),
-        known,IFNA(FILTER(paidDates,paidNames=item,checked=TRUE,ISNUMBER(paidDates)),period),
+        known,VSTACK(IFNA(FILTER(paidDates,paidNames=item,checked=TRUE,ISNUMBER(paidDates)),period),
+          IFNA(FILTER(자동대조!A2:A,자동대조!F2:F=item,자동대조!G2:G=IF(kind="수입","수령 추정","결제 확인")),period),
+          IFNA(FILTER(자동대조!A2:A,자동대조!F2:F=(${groupLabel_()}),자동대조!G2:G="합산 수령 확인"),period)),
         paidMonths,ARRAYFORMULA(EOMONTH(known,-1)+1),
         horizon,MAX(period,MAX(starts),MAX(paidMonths)),
         span,12*(YEAR(horizon)-YEAR(period))+MONTH(horizon)-MONTH(period)+12,

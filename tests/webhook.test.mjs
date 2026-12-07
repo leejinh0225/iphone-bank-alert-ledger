@@ -17,6 +17,7 @@ class Sheet {
   getLastRow() { return this.rows.length; }
   getLastColumn() { return this.rows.reduce((max, row) => Math.max(max, row.length), 0); }
   getMaxColumns() { return 26; }
+  getMaxRows() { return 1000; }
   getSheetId() { return 42; }
   setColumnWidth() { return this; }
   setFrozenRows() {}
@@ -44,6 +45,7 @@ class Sheet {
     };
     const range = {
       getValue: read,
+      getDataValidation: () => null,
       isBlank: () => read() === '',
       getFormula: () => typeof read() === 'string' && read().startsWith('=') ? read() : '',
       getValues: () => Array.from({length: height}, (_, i) =>
@@ -130,7 +132,7 @@ function fixture() {
 
 test('빈 시트 설치, 재실행, 토큰 교체', () => {
   const f = fixture();
-  assert.deepEqual(f.book.getSheets().map(s => s.name), ['대시보드','거래내역','원본알림','설정','에이전트 가이드','고정항목','월간계획','결제·수령확인']);
+  assert.deepEqual(f.book.getSheets().map(s => s.name), ['대시보드','거래내역','원본알림','설정','에이전트 가이드','대조규칙','자동대조','고정항목','월간계획','결제·수령확인']);
   assert.match(f.book.getSheetByName('대시보드').getRange('B4').getValue(), /^=IF\(/);
   assert.match(f.settings.getRange('B10').getValue(), /MAX\(원본알림!/);
   f.settings.getRange('B2').setValue(100000);
@@ -341,4 +343,23 @@ test('기존 월간계획에 상태 열을 추가하고 재설치 때 기준월�
   plan.getRange('I16').setValue('기존 메모');
   assert.throws(() => f.g.setup(), /H11:I/);
   assert.equal(plan.getRange('I16').getValue(), '기존 메모');
+});
+
+test('자동 대조 재설치가 사용자 규칙·직접 지정한 분류·대시보드 수식을 보존', () => {
+  const f = fixture();
+  const rules = f.book.getSheetByName('대조규칙');
+  const dash = f.book.getSheetByName('대시보드');
+  const match = f.book.getSheetByName('자동대조');
+  assert.equal(dash.getRange('B6').getFormula(), '=자동대조!K2+자동대조!K3');
+  assert.equal(dash.getRange('B9').getFormula(), f.g.forecastFormula_());
+  assert.equal(f.send().ok, true);
+  f.tx.getRange('F2').setValue('본인 이체');
+  rules.getRange('A2:F2').setValues([['활동비','다른 계좌','^예시 계좌$',0.2,0.05,'정기 수입']]);
+  dash.getRange('B9').setFormula('=B4');
+  f.g.setup();
+  assert.equal(dash.getRange('B9').getFormula(), '=B4');
+  assert.equal(rules.getRange('E2').getValue(), 0.05);
+  assert.equal(f.tx.getRange('F2').getValue(), '본인 이체');
+  assert.equal(f.send().duplicate, true);
+  assert.equal(match.getRange('F2').getFormula(), f.g.reconciliationLayout_().candidate);
 });
