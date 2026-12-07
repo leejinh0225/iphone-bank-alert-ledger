@@ -382,7 +382,10 @@ test('자동 대조 재설치가 사용자 규칙·직접 지정한 분류·대�
   assert.equal(dash.getRange('B8').getFormula(), daily);
   dash.getRange('A8:B8').setValues([['일평균 지출', '=IFERROR(B6/DAY(TODAY()),0)']]);
   f.g.setup();
-  assert.equal(dash.getRange('A8').getValue(), '일평균 변동 소비 (월초 기준)');
+  assert.equal(dash.getRange('A8').getValue(), '일평균 변동 소비');
+  dash.getRange('A8').setValue('일평균 변동 소비 (월초 기준)');
+  f.g.setup();
+  assert.equal(dash.getRange('A8').getValue(), '일평균 변동 소비');
   assert.equal(dash.getRange('B8').getFormula(), daily);
   assert.equal(dash.getRange('B9').getFormula(), f.g.forecastFormula_());
   assert.equal(f.send().ok, true);

@@ -30,7 +30,7 @@ function monthTotal_(type) {
 // 대조 확인 대기는 거래내역에 있는 거래 중 자동 판정을 보류하고 소비 분류가 비어 있는 건입니다.
 const RAW_REVIEW_LABEL = '원본 미판독 (안내 포함)';
 const MATCH_REVIEW_LABEL = '대조 확인 대기';
-const DAILY_SPENDING_LABEL = '일평균 변동 소비 (월초 기준)';
+const DAILY_SPENDING_LABEL = '일평균 변동 소비';
 const DAILY_SPENDING_FORMULA = '=자동대조!K2/DAY(TODAY())';
 
 function rawReviewFormula_() {
@@ -359,9 +359,10 @@ function setupReconciliation_(ss, dashboard) {
   const daily = dashboard.getRange('B8');
   if (normalize(daily.getFormula()) === '=IFERROR(B6/DAY(TODAY()),0)') {
     daily.setFormula(DAILY_SPENDING_FORMULA);
-    const label = dashboard.getRange('A8');
-    if (label.getValue() === '일평균 지출') label.setValue(DAILY_SPENDING_LABEL);
   }
+  const label = dashboard.getRange('A8');
+  if (['일평균 지출', '일평균 변동 소비 (월초 기준)'].includes(label.getValue()) &&
+      normalize(daily.getFormula()) === DAILY_SPENDING_FORMULA) label.setValue(DAILY_SPENDING_LABEL);
   if (normalize(dashboard.getRange('B9').getFormula()) === normalize(oldForecast)) dashboard.getRange('B9').setFormula(forecastFormula_());
   // 이전 기본 검토 건수는 원본의 미판독만 셌습니다. 기본 표를 쓰는 경우에만 이름과 범위를 바꾸고 대조 건수를 따로 둡니다.
   if (dashboard.getRange('A11').getValue() === '검토할 원본 알림' &&
