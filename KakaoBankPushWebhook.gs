@@ -58,6 +58,7 @@ function onOpen() {
   SpreadsheetApp.getUi().createMenu('카카오뱅크 수집')
     .addItem('기기 토큰 발급 / 교체', 'issueDeviceToken')
     .addItem('고정항목 금액순 정렬', 'sortRecurringItems')
+    .addItem('기존 거래의 빈 거래처 채우기', 'backfillCounterparties')
     .addToUi();
 }
 
@@ -401,6 +402,85 @@ function doPost(e) {
   }
 }
 
+function counterpartyFromNotice_(lines, type) {
+  const unique = values => {
+    const names = [...new Set(values.map(value => value.trim()).filter(Boolean))];
+    return names.length === 1 ? names[0] : '';
+  };
+  const card = /^(?:카카오뱅크\s*)?(?:체크카드|신용카드|카드)\s*(?:\([^)]*\)|\[[^\]]*\])?\s*[|｜]\s*(.+)$/;
+  const account = /^(?:카카오뱅크\s*)?(?:입출금통장|입출금계좌|모임통장|개인사업자통장|저금통|세이프박스|통장|계좌)\s*(?:\([^)]*\)|\[[^\]]*\])?$/;
+  const labels = type === '입금' ? /^(?:보낸\s*(?:분|사람)|입금자(?:명)?|송금인|의뢰인)\s*[:：]\s*(.+)$/ :
+    type === '출금' ? /^(?:받는\s*(?:분|사람)|수취인(?:명)?|받는\s*이|거래처|가맹점(?:명)?|사용처|결제처)\s*[:：]\s*(.+)$/ :
+    /^(?:가맹점(?:명)?|사용처|결제처|거래처)\s*[:：]\s*(.+)$/;
+  const explicit = [];
+  let hasStructure = false;
+  for (const line of lines) {
+    const merchant = line.match(card);
+    const labelled = line.match(labels);
+    if (merchant || labelled) {
+      hasStructure = true;
+      if (labelled) explicit.push(labelled[1]);
+      if (merchant && (type === '카드' || type === '취소' || type === '출금')) explicit.push(merchant[1]);
+    }
+    const parts = line.split(/\s*(?:→|←|->|<-)\s*/);
+    if (parts.length === 1) continue;
+    hasStructure = true;
+    if (parts.length !== 2) continue;
+    const [from, to] = /←|<-/.test(line) ? parts.reverse() : parts;
+    if (type === '입금' && account.test(to) && !account.test(from)) explicit.push(from);
+    if (type === '출금' && account.test(from) && !account.test(to)) explicit.push(to);
+  }
+  if (hasStructure) return unique(explicit);
+  // 이름만 별도 줄로 오는 형식은 후보가 하나일 때만 사용합니다.
+  return unique(lines.filter(line =>
+    !/[0-9][0-9,]*\s*원|잔액|잔여|입금|출금|승인|취소|결제|이체|송금|카드|카카오뱅크|알림|안내|조회|확인하세요|이용내역|https?:|[:：|｜]/i.test(line) &&
+    !/^\d{2,4}[./-]|^[\d\s*()-]+$/.test(line) && !account.test(line)
+  ));
+}
+
+function notificationType_(text) {
+  const direction = text.replace(/입출금|출금가능금액/g, ' ');
+  if (/승인취소|결제취소|취소/.test(direction)) return '취소';
+  if (/입금|받은|충전/.test(direction)) return '입금';
+  if (/출금|보낸|인출/.test(direction)) return '출금';
+  if (/체크카드|카드|승인|결제|사용/.test(direction)) return '카드';
+  return '검토';
+}
+
+// 웹훅과 같은 잠금을 사용하고 원본 행·중복키·거래 유형·금액을 대조합니다.
+function backfillCounterparties() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const tx = ss.getSheetByName(SHEET_NAMES.transactions);
+    const raw = ss.getSheetByName(SHEET_NAMES.raw);
+    if (!tx || !raw) throw new Error('거래내역 및 원본알림 탭을 확인하세요.');
+    let filled = 0;
+    if (tx.getLastRow() < 2 || raw.getLastRow() < 2) return filled;
+    const rows = tx.getRange(2, 1, tx.getLastRow() - 1, 12).getValues();
+    const originals = raw.getRange(2, 1, raw.getLastRow() - 1, 8).getValues();
+    rows.forEach((row, i) => {
+      const rawIndex = row[9];
+      if (row[4] || !Number.isInteger(rawIndex) || !row[10]) return;
+      const source = originals[rawIndex - 2];
+      if (!source || source[1] !== 'com.kakaobank.channel' || source[5] !== '거래내역 추가' ||
+          source[6] !== i + 2 || source[7] !== row[10]) return;
+      const message = source.slice(2, 5).filter(Boolean).join('\n').normalize('NFC');
+      const parsed = parseKakaoNotification_(message);
+      if (parsed.review || !parsed.counterparty || parsed.type !== row[1] || parsed.amount !== row[2]) return;
+      const cell = tx.getRange(i + 2, 5);
+      if (!cell.isBlank()) return;
+      cell.setValue(safeText_(parsed.counterparty));
+      filled++;
+    });
+    console.log('거래처/상대방 보완 ' + filled + '건');
+    return filled;
+  } finally {
+    try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+  }
+}
+
 function parseKakaoNotification_(text) {
   const lines = String(text).split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   const compact = lines.join(' ');
@@ -412,20 +492,11 @@ function parseKakaoNotification_(text) {
   const amounts = [...transactionText.matchAll(/([0-9][0-9,]*)\s*원/g)];
   const amount = amounts.length === 1 ? Number(amounts[0][1].replace(/,/g, '')) : null;
 
-  // Avoid classifying generic labels such as '입출금' or '출금가능금액' as direction.
-  const directionText = compact.replace(/입출금|출금가능금액/g, ' ');
-  let type = '검토';
-  if (/(승인취소|결제취소|취소)/.test(directionText)) type = '취소';
-  else if (/(입금|받은|충전)/.test(directionText)) type = '입금';
-  else if (/(출금|보낸|인출)/.test(directionText)) type = '출금';
-  else if (/(체크카드|카드|승인|결제|사용)/.test(directionText)) type = '카드';
-
-  const candidates = lines.filter(line =>
-    !/[0-9][0-9,]*\s*원/.test(line) &&
-    !/(잔액|잔여|입금|출금|승인|취소|결제|이체|송금|체크카드|카카오뱅크)/.test(line) &&
-    !/^\d{2,4}[./-]/.test(line)
-  );
-  const counterparty = candidates.length ? candidates[candidates.length - 1] : '';
+  // 금액이 있는 거래 제목을 우선해 본문의 가맹점명이나 송금 명목으로 유형이 바뀌는 것을 방지합니다.
+  const title = lines[0] || '';
+  const titleIsTransaction = /^(?:카드\s*)?(?:입금|출금|결제\s*취소|승인\s*취소|취소|승인|결제)\s*[:：]?\s*[\d,]+\s*원\s*$/.test(title);
+  const type = notificationType_(titleIsTransaction ? title : compact);
+  const counterparty = counterpartyFromNotice_(lines, type);
   const review = !Number.isSafeInteger(amount) || amount <= 0 || type === '검토' || /예정|광고|이벤트|한도 안내|거절|실패|미승인|승인요청|결제 요청|예상/.test(compact);
   const balanceImpact = (type === '입금' || type === '출금') ? 'Y' : 'N';
 

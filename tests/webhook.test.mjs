@@ -46,6 +46,8 @@ class Sheet {
       getValue: read,
       isBlank: () => read() === '',
       getFormula: () => typeof read() === 'string' && read().startsWith('=') ? read() : '',
+      getValues: () => Array.from({length: height}, (_, i) =>
+        Array.from({length: width}, (_, j) => this.rows[row - 1 + i]?.[column - 1 + j] ?? '')),
       getDisplayValues: () => Array.from({length: height}, (_, i) =>
         Array.from({length: width}, (_, j) => String(this.rows[row - 1 + i]?.[column - 1 + j] ?? ''))),
       setValue: value => range.setValues([[value]]),
@@ -193,6 +195,44 @@ test('거래처로 추출한 자유 텍스트를 그대로 셀 수식으로 쓰�
   const f = fixture();
   assert.equal(f.send({body: '입금 500원\n  =예시'}).ok, true);
   assert.equal(f.tx.rows[1][4], "'=예시");
+});
+
+test('카드 가맹점, 이체 상대방, 리워드 지급 명목은 원문에서 방향에 맞게 읽음', () => {
+  const f = fixture();
+  const cases = [
+    ['카드 결제 800원', '체크카드(0000) | 예시문구 2호점', '카드', '예시문구 2호점'],
+    ['카드 결제 800원', '체크카드(0000) ｜ 충전소', '카드', '충전소'],
+    ['카드 결제취소 800원', '가맹점명: 예시문구', '취소', '예시문구'],
+    ['입금 800원', '카드 결제 리워드 → 입출금통장(0000)', '입금', '카드 결제 리워드'],
+    ['출금 800원', '입출금통장(0000) → 상대방', '출금', '상대방'],
+    ['출금 800원', '상대방 ← 입출금통장(0000)', '출금', '상대방'],
+    ['입금 800원', '입출금통장(0000) ← 예시인', '입금', '예시인'],
+    ['입금 800원', '보낸 분: 예시인', '입금', '예시인'],
+    ['출금 800원', '받는 분: 예시인', '출금', '예시인'],
+    ['카드 결제 800원', '가맹점: 가상상호\n사용처: 다른상호', '카드', ''],
+    ['출금 800원', '통장(0000) → 계좌(1111)', '출금', ''],
+    ['출금 800원', '거래 내역 조회', '출금', '']
+  ];
+  for (const [title, line, type, party] of cases) {
+    const parsed = f.send({title: title.normalize('NFD'),body: (line+'\r\n잔액 0원').normalize('NFD'),probe:true}).parsed;
+    assert.deepEqual([parsed.type,parsed.amount,parsed.balance,parsed.counterparty], [type,800,0,party]);
+  }
+  assert.equal(f.send({title:'카드 결제 800원', body:'체크카드(0000) | =예시'}).ok, true);
+  assert.equal(f.tx.getRange('E2').getValue(), "'=예시");
+});
+
+test('빈 거래처만 원본과 대조해 보완하고 사용자가 입력한 값과 연결 불일치 행은 보존', () => {
+  const f = fixture();
+  for (const shop of ['가상서점','가상식당','가상문구','가상카페']) {
+    f.send({title:'카드 결제 800원', body:'체크카드(0000) | '+shop});
+  }
+  f.tx.getRange('E2:E5').setValues([[''],['직접 기록'],[''],['']]);
+  f.tx.getRange('K4').setValue('다른 원본 키');
+  f.tx.getRange('C5').setValue(900);
+  assert.equal(f.g.backfillCounterparties(),1);
+  assert.equal(f.g.backfillCounterparties(),0);
+  assert.deepEqual(f.tx.getRange('E2:E5').getValues(),[['가상서점'],['직접 기록'],[''],['']]);
+  assert.equal(f.tx.getLastRow(),5);
 });
 
 for (const failure of ['거래 쓰기', '원본 완료 표시']) {
