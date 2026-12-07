@@ -30,6 +30,8 @@ function monthTotal_(type) {
 // 대조 확인 대기는 거래내역에 있는 거래 중 자동 판정을 보류하고 소비 분류가 비어 있는 건입니다.
 const RAW_REVIEW_LABEL = '원본 미판독 (안내 포함)';
 const MATCH_REVIEW_LABEL = '대조 확인 대기';
+const DAILY_SPENDING_LABEL = '일평균 변동 소비 (월초 기준)';
+const DAILY_SPENDING_FORMULA = '=자동대조!K2/DAY(TODAY())';
 
 function rawReviewFormula_() {
   return '=COUNTIF(원본알림!F2:F,"거래 패턴 미확인")+COUNTIF(원본알림!F2:F,"수신")';
@@ -56,7 +58,7 @@ function createDashboard_(sheet) {
     ['이번 달 카뱅 입금', '=' + monthTotal_('입금')],
     ['이번 달 지출', '=' + monthTotal_('출금') + '+' + monthTotal_('카드') + '-' + monthTotal_('취소')],
     ['남은 예산', '=IF(ISNUMBER(설정!B2),설정!B2-B6,"예산 입력 필요")'],
-    ['일평균 지출', '=IFERROR(B6/DAY(TODAY()),0)'],
+    [DAILY_SPENDING_LABEL, DAILY_SPENDING_FORMULA],
     ['월말 예상 잔액', '=IF(ISNUMBER(B4),B4-B8*(EOMONTH(TODAY(),0)-TODAY()),"기준 잔액 필요")'],
     ['마지막 알림 수신', '=설정!B10'],
     [RAW_REVIEW_LABEL, rawReviewFormula_()],
@@ -153,14 +155,14 @@ function setupWorkbook_(ss) {
   raw.getRange('A2:A').setNumberFormat(DATE_FORMAT);
   tx.getRange('A2:A').setNumberFormat(DATE_FORMAT);
   tx.getRange('C2:D').setNumberFormat('#,##0');
+  const guide = ss.getSheetByName(GUIDE_SHEET) || ss.insertSheet(GUIDE_SHEET);
+  ensureSheet_(ss, '대조규칙', RULE_HEADERS);
+  ensureSheet_(ss, '자동대조', MATCH_HEADERS);
   if (!dashboard.getLastRow()) createDashboard_(dashboard);
   if (dashboard.getRange('A5').getValue() === '이번 달 수입' &&
       dashboard.getRange('B5').getFormula() === '=' + monthTotal_('입금')) {
     dashboard.getRange('A5').setValue('이번 달 카뱅 입금');
   }
-  const guide = ss.getSheetByName(GUIDE_SHEET) || ss.insertSheet(GUIDE_SHEET);
-  ensureSheet_(ss, '대조규칙', RULE_HEADERS);
-  ensureSheet_(ss, '자동대조', MATCH_HEADERS);
   setupMonthlyPlan_(ss);
   setupReconciliation_(ss, dashboard);
   refreshAgentGuide_(guide);
@@ -354,6 +356,12 @@ function setupReconciliation_(ss, dashboard) {
   const oldSpend = '='+monthTotal_('출금')+'+'+monthTotal_('카드')+'-'+monthTotal_('취소');
   const oldForecast = '=IF(ISNUMBER(B4),B4-B8*(EOMONTH(TODAY(),0)-TODAY()),"기준 잔액 필요")';
   if (normalize(dashboard.getRange('B6').getFormula()) === normalize(oldSpend)) dashboard.getRange('B6').setFormula('=자동대조!K2+자동대조!K3');
+  const daily = dashboard.getRange('B8');
+  if (normalize(daily.getFormula()) === '=IFERROR(B6/DAY(TODAY()),0)') {
+    daily.setFormula(DAILY_SPENDING_FORMULA);
+    const label = dashboard.getRange('A8');
+    if (label.getValue() === '일평균 지출') label.setValue(DAILY_SPENDING_LABEL);
+  }
   if (normalize(dashboard.getRange('B9').getFormula()) === normalize(oldForecast)) dashboard.getRange('B9').setFormula(forecastFormula_());
   // 이전 기본 검토 건수는 원본의 미판독만 셌습니다. 기본 표를 쓰는 경우에만 이름과 범위를 바꾸고 대조 건수를 따로 둡니다.
   if (dashboard.getRange('A11').getValue() === '검토할 원본 알림' &&
