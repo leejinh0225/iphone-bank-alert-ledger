@@ -32,9 +32,12 @@ const RAW_REVIEW_LABEL = '원본 미판독 (안내 포함)';
 const MATCH_REVIEW_LABEL = '대조 확인 대기';
 const DAILY_SPENDING_LABEL = '일평균 변동 소비';
 const DAILY_SPENDING_FORMULA = '=자동대조!K2/DAY(TODAY())';
+const CASHFLOW_SHEET = '월별 입출금';
+const CASHFLOW_HEADERS = ['거래시각', '거래처/상대방', '입금', '출금', '거래 후 잔액', '유형', '출처'];
+const STATEMENT_SOURCE = '카카오뱅크 명세서';
 
 function rawReviewFormula_() {
-  return '=COUNTIF(원본알림!F2:F,"거래 패턴 미확인")+COUNTIF(원본알림!F2:F,"수신")';
+  return '=COUNTIF(원본알림!F2:F,"거래 패턴 미확인")+COUNTIF(원본알림!F2:F,"수신")+COUNTIF(원본알림!F2:F,"명세서 대조 필요")';
 }
 
 function matchReviewFormula_() {
@@ -70,11 +73,52 @@ function createDashboard_(sheet) {
   sheet.setColumnWidth(1, 175).setColumnWidth(2, 210);
 }
 
+function setupCashflow_(ss, dashboard, ledger) {
+  const view = ss.getSheetByName(CASHFLOW_SHEET) || ss.insertSheet(CASHFLOW_SHEET);
+  const plan = ss.getSheetByName('월간계획');
+  const link = (target, title) => '=HYPERLINK("#gid=' + target.getSheetId() + '","' + title + '")';
+  ensureRows_(view, ledger.getMaxRows() + 5);
+  if (!view.getLastRow()) view.getRange('A6:G6').setValues([CASHFLOW_HEADERS]);
+  if (view.getRange('A2').isBlank()) view.getRange('A2').setValue('조회월');
+  if (view.getRange('B2').isBlank()) view.getRange('B2').setFormula('=월간계획!B2');
+  if (view.getRange('D2').isBlank()) view.getRange('D2').setFormula(link(plan, '조회월 변경'));
+  if (view.getRange('A4:H4').isBlank()) view.getRange('A4:H4').setValues([[
+    '거래 건수', '=COUNT(A7:A)', '총 입금', '=SUM(C7:C)', '총 출금', '=SUM(D7:D)', '순증감', '=D4-F4'
+  ]]);
+  if (view.getRange('A7').isBlank()) view.getRange('A7').setFormula(
+    '=IFNA(LET(first,EOMONTH($B$2,-1)+1,next,EDATE(first,1),' +
+    'data,SORT(FILTER(거래내역!A2:L,ISNUMBER(거래내역!A2:A),거래내역!A2:A>=first,거래내역!A2:A<next,거래내역!F2:F<>"중복 제외"),1,TRUE),' +
+    'kind,CHOOSECOLS(data,2),amt,CHOOSECOLS(data,3),HSTACK(CHOOSECOLS(data,1,5),' +
+    'ARRAYFORMULA(IF(((kind="입금")+(kind="취소"))>0,amt,"")),ARRAYFORMULA(IF(((kind="출금")+(kind="카드"))>0,amt,"")),CHOOSECOLS(data,4,2,8))),"")');
+  if (view.getRange('A1').isBlank()) {
+    view.setFrozenRows(6);
+    view.getRange('A6:G6').setFontWeight('bold').setBackground('#e8f0f4');
+    view.getRange('B2').setNumberFormat('yyyy"년" m"월"');
+    view.getRange('A7:A').setNumberFormat(DATE_FORMAT);
+    view.getRange('C7:E').setNumberFormat('#,##0');
+    [175, 200, 110, 110, 125, 95, 160, 110].forEach((w, i) => view.setColumnWidth(i + 1, w));
+    view.getRange('A1').setValue('카카오뱅크 월별 입출금');
+  }
+  const details = [
+    ['월 고정 수입·지출', link(plan, '월간계획 열기')],
+    ['고정항목 관리', link(ss.getSheetByName('고정항목'), '고정항목 등록·변경')],
+    [CASHFLOW_SHEET, link(view, '월별 내역 열기')],
+    ['월말 예상 잔액 계산', '현재 잔액 + 수집 계좌의 미완료 수입 − 미완료 고정 지출 − 관측 기간의 일평균 변동 지출 × 남은 일수'],
+    ['관측 기간', '=자동대조!K4&"일"'],
+    ['다른 계좌의 남은 수입', '=자동대조!K8']
+  ];
+  details.forEach((row, i) => {
+    const range = dashboard.getRange(17 + i, 1, 1, 2);
+    if (range.isBlank()) range.setValues([row]);
+  });
+}
+
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('카카오뱅크 수집')
     .addItem('기기 토큰 발급 / 교체', 'issueDeviceToken')
     .addItem('고정항목 금액순 정렬', 'sortRecurringItems')
     .addItem('기존 거래의 빈 거래처 채우기', 'backfillCounterparties')
+    .addItem('선택한 명세서 거래 반영', 'importSelectedStatement')
     .addToUi();
 }
 
@@ -115,6 +159,7 @@ function setupWorkbook_(ss) {
   checkHeader_(ss, '결제·수령확인', 1, PAYMENT_HEADERS);
   checkHeader_(ss, '대조규칙', 1, RULE_HEADERS);
   checkHeader_(ss, '자동대조', 1, MATCH_HEADERS);
+  checkHeader_(ss, CASHFLOW_SHEET, 6, CASHFLOW_HEADERS);
   const existingPlan = ss.getSheetByName('월간계획');
   if (existingPlan && existingPlan.getLastColumn() >= 8 && existingPlan.getLastRow() >= 11) {
     const tracking = existingPlan.getRange(11, 8, existingPlan.getLastRow() - 10,
@@ -144,12 +189,13 @@ function setupWorkbook_(ss) {
       ['자동수집 상태', '첫 알림 대기', '알림이 기록되면 갱신됩니다.'],
       ['웹 앱 URL', '', '배포 후 원하면 /exec 주소를 적으세요.'],
       ['마지막 수집 시각', '', '원본알림 기준'],
-      ['마지막 잔액 알림 시각', '', '거래 후 잔액이 있는 거래 기준']
+      ['마지막 거래 잔액 시각', '', '푸시 또는 명세서에 거래 후 잔액이 있는 최근 거래 기준']
     ]);
     settings.setColumnWidth(1, 175).setColumnWidth(2, 195).setColumnWidth(3, 350);
   }
   settings.getRange('B10').setFormula('=IF(COUNT(원본알림!A2:A),MAX(원본알림!A2:A),"수집 전")');
   settings.getRange('B11').setFormula('=IF(COUNT(거래내역!D2:D),MAX(FILTER(거래내역!A2:A,ISNUMBER(거래내역!D2:D))),"잔액 알림 수집 전")');
+  if (settings.getRange('A11').getValue() === '마지막 잔액 알림 시각') settings.getRange('A11').setValue('마지막 거래 잔액 시각');
   settings.getRange('B10:B11').setNumberFormat(DATE_FORMAT);
   settings.getRange('B4').setNumberFormat(DATE_FORMAT);
   raw.getRange('A2:A').setNumberFormat(DATE_FORMAT);
@@ -164,6 +210,7 @@ function setupWorkbook_(ss) {
     dashboard.getRange('A5').setValue('이번 달 카뱅 입금');
   }
   setupMonthlyPlan_(ss);
+  setupCashflow_(ss, dashboard, tx);
   setupReconciliation_(ss, dashboard);
   refreshAgentGuide_(guide);
   PropertiesService.getScriptProperties().setProperty('SPREADSHEET_ID', ss.getId());
@@ -177,19 +224,19 @@ const GUIDE_HEADER = ['항목', '읽는 방법'];
 function agentGuideRows_() {
   return [
     ['읽는 순서', '자료 출처와 범위를 먼저 확인하고, 실적과 예정·확인 상태를 구분해 읽은 뒤, 수집 상태로 최신성과 확인 대기 건을 점검합니다. 아래 행도 이 순서를 따릅니다.'],
-    ['자료 출처', '아이폰 단축어가 전달한 카카오뱅크 앱 푸시만 기록합니다. 은행 거래내역이나 명세서를 옮긴 자료가 아니며, 전달되지 않은 알림은 나중에 채워지지 않습니다. 받은 문구는 원본알림에, 판독한 거래는 거래내역에 있습니다.'],
+    ['자료 출처', '원본알림에는 아이폰이 전달한 카카오뱅크 푸시가 기록됩니다. 거래내역에는 판독한 푸시와 직접 가져온 명세서 거래가 함께 있으며 H열에 출처가 표시됩니다. 월별 입출금에서 조회월의 내역과 합계를 봅니다.'],
     ['계좌 범위', '대시보드의 잔액·입금·지출은 알림을 받는 한 계좌(수집 계좌) 기준입니다. 다른 계좌·카드사·현금 거래와 그 잔액은 포함하지 않으므로 전체 자산이나 전체 소득으로 해석하지 않습니다.'],
     ['이용 방식', '조회 도구는 값을 읽을 때 근거가 된 탭·열과 기준 시각을 함께 제시합니다. 분류, 결제·수령 확인, 설정과 대조규칙은 소유자가 직접 바꾸거나 소유자의 확인을 받은 뒤 바꿉니다.'],
     ['거래 실적', '거래내역의 거래시각·유형·금액·거래처/상대방·분류를 사용합니다. 유형은 입금·출금·카드·취소이고 금액은 모두 양수입니다. 취소는 원래 결제를 되돌리는 금액으로 읽습니다.'],
-    ['지출 집계', '이번 달 지출(대시보드 B6)은 자동대조 H열의 변동 지출과 고정 지출에서 취소를 뺀 값이며, 분류가 본인 이체·중복 제외인 거래는 빠집니다. 같은 결제가 카드와 출금 알림으로 두 번 기록될 수 있으므로 미분류인 비슷한 쌍은 중복 가능성을 함께 알립니다.'],
+    ['지출 집계', '이번 달 소비(B6)는 변동·고정 지출에서 취소를 차감합니다. 본인 이체와 중복 제외 거래는 소비에서 빠집니다. B7은 월 예산에서 소비를 뺀 값이고, B8은 변동 소비를 이번 달 첫날부터 오늘까지의 일수로 나눈 값입니다.'],
     ['입금과 소득', '이번 달 카뱅 입금(B5)은 수집 계좌에 들어온 입금 전체입니다. 본인 계좌 간 이체, 환불, 다른 계좌에 있던 잔액이 섞일 수 있으므로 입금액만으로 소득이나 원래 수입의 금액·수령 여부를 확정하지 않습니다. 환불이 입금으로 오면 지출은 줄지 않습니다.'],
-    ['잔액', '현재 잔액(B4)은 마지막 거래 후 잔액 알림(없으면 설정의 기준 잔액)에 이후 거래를 더하고 뺀 추정값이며, 설정 B11의 마지막 잔액 알림 시각과 함께 읽습니다. 분류는 잔액에 영향을 주지 않고, 카드·취소 알림의 반영 여부는 설정 B6과 거래내역 L열을 따릅니다.'],
+    ['잔액', '현재 잔액(B4)은 거래내역의 마지막 거래 후 잔액을 기준으로 이후 입출금을 반영합니다. 거래 잔액이 없으면 설정의 기준 잔액과 확인 시각을 사용합니다. 카드·취소의 반영 여부는 설정 B6과 거래내역 L열에서 확인합니다.'],
     ['월간계획', '고정항목에 등록한 예정 수입·지출을 선택한 달(월간계획 B2) 기준으로 보여 줍니다. 예정액은 계획이므로 실적에 더하지 않습니다. 외화 요금은 참고값이며 합계에는 원화 예정액만 들어갑니다.'],
     ['결제·수령 확인', '월간계획 H열의 결제 완료는 결제·수령확인 체크나 자동대조의 결제 확인, 수령 완료는 소유자의 체크나 합산 수령 확인, 수령 추정은 자동대조의 추정입니다. 예정일 경과나 비슷한 금액만으로 결제·수령을 확정하지 않으며, 확인 기록은 금액 합계에 더하지 않습니다.'],
     ['자동대조', '자동대조 G열의 수동 확인은 후보가 여럿이거나 같은 달 반복·취소가 있어 자동 판정을 보류한 거래입니다. 결제·수령 여부는 결제·수령확인 체크로, 소비 집계는 거래내역 F열 분류(고정 지출·변동 지출·본인 이체 등)로 정리된 뒤에 확정합니다.'],
     ['월말 예측', '월말 예상 잔액(B9)은 현재 잔액에 수집 계좌의 미완료 고정 수입을 더하고 미완료 고정 지출과 남은 일수×변동 지출 일평균을 뺀 값이며, 근거는 자동대조 J:K에 있습니다. 다른 계좌 항목은 넣지 않습니다. 직접 확인한 고정 지출 거래가 변동 지출로 남아 있으면 일평균이 커집니다.'],
     ['수집 상태', '마지막 알림 수신(B10)과 데이터 상태(B12)를 확인합니다. 24시간 이상 새 알림이 없으면 거래가 없었거나 수집이 멈췄을 수 있으므로 은행 앱과 대조합니다.'],
-    ['확인 대기', '원본 미판독(B11)은 거래내역에 반영되지 않은 원본 알림 수로, 광고·결제 예정 같은 안내 문구와 처리 도중 멈춘 원본(처리결과 수신)을 포함합니다. 대조 확인 대기(B13)는 거래내역에 있는 거래 중 자동대조가 수동 확인으로 남기고 F열이 고정 지출·변동 지출·본인 이체로 분류되지 않은 건입니다. 두 수는 겹치지 않으며, 원본 미판독 수가 누락 거래 수를 뜻하지는 않습니다.']
+    ['확인 대기', '원본 미판독(B11)은 거래 패턴 미확인, 수신 중단 또는 명세서 대조가 필요한 원본 수입니다. 안내 문구도 포함합니다. 대조 확인 대기(B13)는 장부에 들어온 거래가 수동 확인으로 남고 소비 분류가 정해지지 않은 건수입니다.']
   ];
 }
 
@@ -210,6 +257,12 @@ function legacyAgentGuideRows_() {
 // 중간에 멈춰도 다음 실행에서 이어서 정리되며, 사용자가 쓴 행은 내용·수식·메모 그대로 아래에 남습니다.
 function refreshAgentGuide_(guide) {
   const defaults = agentGuideRows_();
+  const previous = new Map([
+    ['자료 출처', '아이폰 단축어가 전달한 카카오뱅크 앱 푸시만 기록합니다. 은행 거래내역이나 명세서를 옮긴 자료가 아니며, 전달되지 않은 알림은 나중에 채워지지 않습니다. 받은 문구는 원본알림에, 판독한 거래는 거래내역에 있습니다.'],
+    ['지출 집계', '이번 달 지출(대시보드 B6)은 자동대조 H열의 변동 지출과 고정 지출에서 취소를 뺀 값이며, 분류가 본인 이체·중복 제외인 거래는 빠집니다. 같은 결제가 카드와 출금 알림으로 두 번 기록될 수 있으므로 미분류인 비슷한 쌍은 중복 가능성을 함께 알립니다.'],
+    ['잔액', '현재 잔액(B4)은 마지막 거래 후 잔액 알림(없으면 설정의 기준 잔액)에 이후 거래를 더하고 뺀 추정값이며, 설정 B11의 마지막 잔액 알림 시각과 함께 읽습니다. 분류는 잔액에 영향을 주지 않고, 카드·취소 알림의 반영 여부는 설정 B6과 거래내역 L열을 따릅니다.'],
+    ['확인 대기', '원본 미판독(B11)은 거래내역에 반영되지 않은 원본 알림 수로, 광고·결제 예정 같은 안내 문구와 처리 도중 멈춘 원본(처리결과 수신)을 포함합니다. 대조 확인 대기(B13)는 거래내역에 있는 거래 중 자동대조가 수동 확인으로 남기고 F열이 고정 지출·변동 지출·본인 이체로 분류되지 않은 건입니다. 두 수는 겹치지 않으며, 원본 미판독 수가 누락 거래 수를 뜻하지는 않습니다.']
+  ]);
   if (!guide.getLastRow()) {
     guide.getRange(1, 1, defaults.length + 1, 2).setValues([GUIDE_HEADER, ...defaults]);
     guide.getRange(2, 1, defaults.length, 2).setWrap(true);
@@ -233,6 +286,9 @@ function refreshAgentGuide_(guide) {
     const untouched = formulas[i].every(v => v === '') && notes[i].every(v => v === '') &&
       row.slice(2).every(v => v === '');
     const blank = untouched && row[0] === '' && row[1] === '';
+    if (untouched && previous.has(row[0]) && previous.get(row[0]) === row[1]) {
+      guide.getRange(i + 1, 2).setValue(defaults.find(([name]) => name === row[0])[1]);
+    }
     // 머리글 바로 아래의 빈 행은 이전 실행에서 값 기록 전에 멈춘 삽입 행입니다.
     if (blank && leading) stale.push(i + 1);
     else if (untouched && legacy.has(row.slice(0, 2).join('\u0000'))) { stale.push(i + 1); legacyCount++; }
@@ -364,6 +420,11 @@ function setupReconciliation_(ss, dashboard) {
   if (['일평균 지출', '일평균 변동 소비 (월초 기준)'].includes(label.getValue()) &&
       normalize(daily.getFormula()) === DAILY_SPENDING_FORMULA) label.setValue(DAILY_SPENDING_LABEL);
   if (normalize(dashboard.getRange('B9').getFormula()) === normalize(oldForecast)) dashboard.getRange('B9').setFormula(forecastFormula_());
+  const rawCount = dashboard.getRange('B11');
+  const previousRawCount = '=COUNTIF(원본알림!F2:F,"거래 패턴 미확인")+COUNTIF(원본알림!F2:F,"수신")';
+  if (normalize(rawCount.getFormula()) === normalize(previousRawCount)) {
+    rawCount.setFormula(rawReviewFormula_());
+  }
   // 이전 기본 검토 건수는 원본의 미판독만 셌습니다. 기본 표를 쓰는 경우에만 이름과 범위를 바꾸고 대조 건수를 따로 둡니다.
   if (dashboard.getRange('A11').getValue() === '검토할 원본 알림' &&
       normalize(dashboard.getRange('B11').getFormula()) === normalize('=COUNTIF(원본알림!F2:F,"거래 패턴 미확인")')) {
@@ -525,6 +586,126 @@ function issueDeviceToken() {
   ui.showModalDialog(html, '기기 토큰');
 }
 
+// 명세서는 소유자가 선택한 한 계좌의 연속된 행만 읽습니다. 메일 접근 권한은 사용하지 않습니다.
+function importSelectedStatement() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const input = ss.getActiveRange();
+  if (!input || input.getSheet().getName() !== '명세서 입력' || ![6, 7].includes(input.getNumColumns())) {
+    throw new Error('명세서 입력 탭에서 거래시각부터 내용 또는 메모까지 데이터 행만 선택하세요.');
+  }
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  let result;
+  try {
+    result = importStatementRows_(ss, input.getValues(), input.getRow());
+  } finally {
+    try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+  }
+  SpreadsheetApp.getUi().alert('명세서 ' + result.total + '건 중 ' + result.added + '건 추가, ' +
+    (result.total - result.added) + '건은 이미 장부에 있습니다.');
+}
+
+function statementTime_(value) {
+  if (value && typeof value.getTime === 'function' && Number.isFinite(value.getTime())) return value;
+  const match = /^(\d{4})[.-](\d{2})[.-](\d{2})[ T](\d{2}:\d{2}:\d{2})$/.exec(String(value).trim());
+  if (!match) return null;
+  const local = match[1] + '-' + match[2] + '-' + match[3] + 'T' + match[4];
+  const date = new Date(local + '+09:00');
+  return Number.isFinite(date.getTime()) && seoulStamp_(date) === local ? date : null;
+}
+
+function seoulStamp_(date) {
+  return new Date(date.getTime() + 9 * 3600000).toISOString().slice(0, 19);
+}
+
+function statementWon_(value) {
+  const digits = String(value).trim();
+  if (!/^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(digits)) return NaN;
+  const n = Number(digits.replace(/,/g, ''));
+  return Number.isSafeInteger(n) ? n : NaN;
+}
+
+function readStatementRow_(cells, sheetRow) {
+  const [stamp, direction, amount, balance, kind, party, memo] = cells;
+  const date = statementTime_(stamp), signed = statementWon_(amount), after = statementWon_(balance);
+  if (!date || !Number.isFinite(after) || !Number.isFinite(signed) || signed === 0 ||
+      direction !== (signed > 0 ? '입금' : '출금')) {
+    throw new Error('명세서 ' + sheetRow + '행의 거래시각, 입출금 구분, 부호 있는 원화 금액과 잔액을 확인하세요.');
+  }
+  const type = signed > 0 ? (/취소/.test(kind) ? '취소' : '입금') : (/체크카드결제/.test(kind) ? '카드' : '출금');
+  return [date, type, Math.abs(signed), after, safeText_(party), '미분류',
+    safeText_([kind, memo].filter(Boolean).join(' · ')), STATEMENT_SOURCE, '명세서 기록', '',
+    'statement:' + seoulStamp_(date) + ':' + signed + ':' + after, 'Y'];
+}
+
+function signedAmount_(row) {
+  return ['입금', '취소'].includes(row[1]) ? row[2] : -row[2];
+}
+
+function ledgerIndex_(ledger, statementsOnly) {
+  const byAmount = new Map();
+  const count = ledger.getLastRow() - 1;
+  if (count <= 0) return byAmount;
+  ledger.getRange(2, 1, count, 12).getValues().forEach((row, i) => {
+    if (!row[0] || typeof row[0].getTime !== 'function' ||
+        (statementsOnly && row[7] !== STATEMENT_SOURCE)) return;
+    const amount = signedAmount_(row);
+    if (!byAmount.has(amount)) byAmount.set(amount, []);
+    byAmount.get(amount).push({row, number: i + 2});
+  });
+  return byAmount;
+}
+
+// 명세서에 시각·잔액·거래처가 모두 맞는 기존 거래가 단 하나일 때만 같은 건으로 봅니다.
+function matchStatementRow_(input, byAmount) {
+  const normalize = name => String(name || '').trim().normalize('NFC');
+  const party = normalize(input[4]);
+  const candidates = [];
+  let similarAtAnotherTime = false;
+  for (const entry of byAmount.get(signedAmount_(input)) || []) {
+    const other = entry.row;
+    const sameKey = input[10] && other[10] === input[10];
+    if (!sameKey && input[7] === STATEMENT_SOURCE && other[7] === STATEMENT_SOURCE) continue;
+    const gap = Math.abs(input[0].getTime() - other[0].getTime());
+    const sameParty = party !== '' && party === normalize(other[4]);
+    const sameBalance = Number.isFinite(input[3]) && input[3] === other[3];
+    if (sameKey || gap <= 5000) {
+      candidates.push({number: entry.number, certain: sameKey ? (sameBalance && party === normalize(other[4])) :
+        (gap <= 5000 && sameParty && sameBalance)});
+    } else if (gap < 86400000 && (sameBalance ||
+        (sameParty && (!Number.isFinite(input[3]) || !Number.isFinite(other[3]))))) {
+      similarAtAnotherTime = true;
+    }
+  }
+  if (!candidates.length) return similarAtAnotherTime ? -1 : 0;
+  return candidates.length === 1 && candidates[0].certain ? candidates[0].number : -1;
+}
+
+function importStatementRows_(ss, values, firstRow) {
+  const rows = values.map((r, i) => readStatementRow_(r, firstRow + i));
+  const keys = new Set(rows.map(r => r[10]));
+  if (!rows.length || keys.size !== rows.length) throw new Error('명세서 선택 범위가 비었거나 거래 키가 중복됩니다.');
+  const continuous = list => list.every((r, i) => !i || (r[0] >= list[i-1][0] &&
+    list[i-1][3] + signedAmount_(r) === r[3]));
+  if (!continuous(rows) && !continuous(rows.reverse())) throw new Error('같은 계좌의 연속된 거래인지 시각과 잔액 순서를 확인하세요.');
+  const ledger = ss.getSheetByName(SHEET_NAMES.transactions);
+  const index = ledgerIndex_(ledger, false), used = new Set(), additions = [];
+  for (const row of rows) {
+    const match = matchStatementRow_(row, index);
+    if (match < 0 || used.has(match)) {
+      throw new Error(seoulStamp_(row[0]) + ' 거래에 대조가 필요합니다. 이번 선택은 기록하지 않았습니다.');
+    }
+    if (match) used.add(match);
+    else additions.push(row);
+  }
+  if (additions.length) {
+    const start = ledger.getLastRow() + 1;
+    ensureLedgerRoom_(ss, ledger, start + additions.length - 1);
+    ledger.getRange(start, 1, additions.length, 12).setValues(additions);
+  }
+  return {total: rows.length, added: additions.length};
+}
+
 function doGet() {
   return json_({ ok: true, service: 'kakaobank-push-ingest', method: 'POST' });
 }
@@ -588,14 +769,19 @@ function doPost(e) {
     let transactionRow = '';
     if (!parsed.review && parsed.amount > 0) {
       transactionRow = findKey_(txSheet, 11, dedupeKey);
+      // 과거 명세서를 먼저 반영한 뒤 같은 푸시가 늦게 도착할 수도 있습니다.
+      if (!transactionRow && findKey_(txSheet, 8, STATEMENT_SOURCE)) {
+        const match = matchStatementRow_([receivedAt, parsed.type, parsed.amount, parsed.balance, safeText_(parsed.counterparty)],
+          ledgerIndex_(txSheet, true));
+        if (match !== 0) {
+          rawSheet.getRange(rawRow, 6, 1, 2).setValues([[match > 0 ? '명세서와 대조' : '명세서 대조 필요', match > 0 ? match : '']]);
+          settings.getRange('B8').setValue('웹훅 수신 활성');
+          return json_({ok:true, rawRow, transactionRow:match > 0 ? match : '', reviewRequired:match < 0});
+        }
+      }
       if (!transactionRow) {
         transactionRow = txSheet.getLastRow() + 1;
-        if (transactionRow > txSheet.getMaxRows()) {
-          // 거래 탭을 마지막에 늘려 중간에 실패해도 재전송 때 두 탭을 다시 확인합니다.
-          const match = ss.getSheetByName('자동대조');
-          if (match) ensureRows_(match, txSheet.getMaxRows() + 500);
-          ensureRows_(txSheet, transactionRow);
-        }
+        ensureLedgerRoom_(ss, txSheet, transactionRow);
         if (parsed.type === '카드' && settings.getRange('B6').getValue() === 'Y') parsed.balanceImpact = 'Y';
         txSheet.getRange(transactionRow, 1, 1, 12).setValues([[
           receivedAt, parsed.type, parsed.amount, parsed.balance,
@@ -736,6 +922,17 @@ function findKey_(sheet, column, key) {
 }
 
 // 시트의 최대 행을 넘는 위치는 getRange가 거부하므로, 새 행을 쓰기 전에 여유 행을 붙입니다.
+function ensureLedgerRoom_(ss, ledger, row) {
+  const current = ledger.getMaxRows();
+  if (row <= current) return;
+  const size = Math.max(current + 500, row);
+  const reconciliation = ss.getSheetByName('자동대조');
+  const cashflow = ss.getSheetByName(CASHFLOW_SHEET);
+  if (reconciliation) ensureRows_(reconciliation, size);
+  if (cashflow) ensureRows_(cashflow, size + 5);
+  ensureRows_(ledger, size);
+}
+
 function ensureRows_(sheet, row) {
   const max = sheet.getMaxRows();
   if (row <= max) return false;

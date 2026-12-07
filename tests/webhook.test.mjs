@@ -16,6 +16,7 @@ class Sheet {
     this.maxRows = 1000;
   }
   setName(name) { this.name = name; return this; }
+  getName() { return this.name; }
   getLastRow() { return this.rows.length; }
   getLastColumn() { return this.rows.reduce((max, row) => Math.max(max, row?.length ?? 0), 0); }
   getMaxColumns() { return 26; }
@@ -72,7 +73,7 @@ class Sheet {
     const range = {
       getValue: read,
       getDataValidation: () => null,
-      isBlank: () => read() === '',
+      isBlank: () => matrix(value => value).every(cells => cells.every(value => value === '')),
       getFormula: () => typeof read() === 'string' && read().startsWith('=') ? read() : '',
       getValues: () => matrix(value => value),
       getDisplayValues: () => matrix(value => String(value)),
@@ -158,7 +159,7 @@ function fixture() {
 
 test('빈 시트 설치, 재실행, 토큰 교체', () => {
   const f = fixture();
-  assert.deepEqual(f.book.getSheets().map(s => s.name), ['대시보드','거래내역','원본알림','설정','에이전트 가이드','대조규칙','자동대조','고정항목','월간계획','결제·수령확인']);
+  assert.deepEqual(f.book.getSheets().map(s => s.name), ['대시보드','거래내역','원본알림','설정','에이전트 가이드','대조규칙','자동대조','고정항목','월간계획','결제·수령확인','월별 입출금']);
   assert.match(f.book.getSheetByName('대시보드').getRange('B4').getValue(), /^=IF\(/);
   assert.match(f.settings.getRange('B10').getValue(), /MAX\(원본알림!/);
   f.settings.getRange('B2').setValue(100000);
@@ -405,6 +406,83 @@ test('자동 대조 재설치가 사용자 규칙·직접 지정한 분류·대�
 
 const plain = rows => rows.map(row => Array.from(row ?? [], value => value ?? ''));
 
+test('명세서 반영 메뉴는 푸시와 대조하고 다시 실행해도 분류와 거래 건수를 보존', () => {
+  const f = fixture(), stage = f.book.insertSheet('명세서 입력');
+  const data = [
+    ['2030.04.15 08:12:40','출금',-8500,31500,'체크카드결제','예시서점'],
+    ['2030.04.15 10:10:10','입금','2,000','33,500','일반입금','예시인']
+  ];
+  const range = stage.getRange('B2:G3');
+  range.setValues(data);
+  f.book.getActiveRange = () => ({getSheet: () => stage, getValues: range.getValues, getNumColumns: () => 6, getRow: () => 2});
+  const push = f.send({title:'출금 8,500원',body:'체크카드 | 예시서점\n잔액 31,500원'});
+  assert.ok(push.ok);
+  f.tx.getRange('F2').setValue('고정 지출');
+  f.g.importSelectedStatement();
+  f.g.importSelectedStatement();
+  assert.equal(f.tx.getLastRow(), 3);
+  assert.equal(f.tx.getRange('F2').getValue(), '고정 지출');
+  assert.equal(f.tx.getRange('H3').getValue(), '카카오뱅크 명세서');
+  const late = f.send({receivedAt:'2030-04-15T10:10:12+09:00',title:'입금 2,000원',body:'보낸 분: 예시인\n잔액 33,500원'});
+  assert.equal(late.transactionRow, 3);
+  assert.equal(f.raw.getRange('F3').getValue(), '명세서와 대조');
+  assert.equal(f.tx.getLastRow(), 3);
+  const ambiguous = f.send({receivedAt:'2030-04-15T10:10:13+09:00',title:'입금 2,000원',body:'보낸 분: 예시인'});
+  assert.equal(ambiguous.reviewRequired, true);
+  assert.equal(f.raw.getRange('F4').getValue(), '명세서 대조 필요');
+  assert.equal(f.tx.getLastRow(), 3);
+});
+
+test('명세서 검증 실패 시 일부 행도 쓰지 않고 내림차순·카드취소·수식 모양의 이름을 처리', () => {
+  const f = fixture();
+  const expense = ['2030.04.15 08:12:40','출금',-8500,31500,'체크카드결제','=상점'];
+  const refund = ['2030.04.16 09:00:00','입금',8500,40000,'체크카드결제취소','=상점'];
+  const save = (...rows) => f.g.importStatementRows_(f.book, rows, 2);
+  assert.throws(() => save(expense, expense), /중복/);
+  assert.throws(() => save(expense, [...refund.slice(0,3),40500,...refund.slice(4)]), /잔액 순서/);
+  assert.throws(() => save(expense, ['2030.02.30 00:00:00',...refund.slice(1)]), /거래시각/);
+  assert.equal(f.tx.getLastRow(), 1);
+  assert.equal(save(refund, expense).added, 2);
+  assert.equal(f.tx.getRange('B2').getValue(), '카드');
+  assert.equal(f.tx.getRange('E2').getValue(), "'=상점");
+  assert.equal(f.tx.getRange('B3').getValue(), '취소');
+  assert.equal(f.tx.getRange('L3').getValue(), 'Y');
+  assert.equal(save(expense, refund).added, 0);
+  assert.throws(() => save([...expense.slice(0,5),'거래처 다름']), /대조가 필요/);
+  assert.equal(f.tx.getLastRow(), 3);
+});
+
+test('월별 입출금과 대시보드 연결은 기존 설치에도 추가되며 맞춤 셀을 보존', () => {
+  const f = fixture(), dash = f.book.getSheetByName('대시보드'), view = f.book.getSheetByName('월별 입출금');
+  assert.equal(view.getRange('B2').getFormula(), '=월간계획!B2');
+  assert.match(view.getRange('A7').getFormula(), /거래내역!F2:F<>"중복 제외"/);
+  assert.match(view.getRange('A7').getFormula(), /kind="취소"/);
+  assert.equal(view.getRange('H4').getFormula(), '=D4-F4');
+  assert.ok(view.getMaxRows() >= f.tx.getMaxRows() + 5);
+  assert.match(dash.getRange('B19').getFormula(), /월별 내역 열기/);
+  assert.equal(dash.rows.filter(r => /일평균/.test(r?.[0] || '')).length, 1);
+  view.rows = [];
+  dash.getRange('A19:B19').setValues([['','=1']]);
+  f.g.setup();
+  assert.equal(dash.getRange('B19').getFormula(), '=1');
+  assert.ok(view.getRange('A7').getFormula());
+  view.getRange('A6').setValue('기존 다른 자료');
+  assert.throws(() => f.g.setup(), /월별 입출금 탭의 열 구성/);
+});
+
+test('금액과 잔액이 반복돼도 시각이 일치하는 단일 푸시를 찾고 모호한 선택은 기록 전 보류', () => {
+  const f = fixture();
+  const notice = {title:'출금 900원',body:'체크카드 | 예시서점\n잔액 1,000원'};
+  f.send({...notice,receivedAt:'2030-04-15T09:00:00+09:00'});
+  f.send({...notice,receivedAt:'2030-04-15T11:00:03+09:00'});
+  const row = ['2030.04.15 11:00:00','출금',-900,1000,'체크카드결제','예시서점'];
+  assert.equal(f.g.importStatementRows_(f.book,[row],1).added, 0);
+  const before = ['2030.04.15 10:59:00','입금',100,1900,'일반입금','예시인'];
+  f.send({...notice,receivedAt:'2030-04-15T11:00:04+09:00'});
+  assert.throws(() => f.g.importStatementRows_(f.book,[before,row],1), /대조가 필요/);
+  assert.equal(f.tx.getLastRow(), 4);
+});
+
 test('새 설치의 기본 안내는 출처·범위부터 수집 상태까지 순서대로 넣고 서비스 이름을 쓰지 않음', () => {
   const f = fixture();
   const guide = f.book.getSheetByName('에이전트 가이드');
@@ -475,7 +553,7 @@ test('원본 미판독과 대조 확인 대기를 따로 세고 기본 표일 �
     ['원본 미판독 (안내 포함)', f.g.rawReviewFormula_()],
     ['대조 확인 대기', f.g.matchReviewFormula_()]
   ]);
-  assert.match(f.g.rawReviewFormula_(), /"거래 패턴 미확인"\)\+COUNTIF\(원본알림!F2:F,"수신"\)$/);
+  assert.match(f.g.rawReviewFormula_(), /"거래 패턴 미확인"\)\+COUNTIF\(원본알림!F2:F,"수신"\)\+COUNTIF\(원본알림!F2:F,"명세서 대조 필요"\)$/);
   assert.match(f.g.matchReviewFormula_(), /^=COUNTIFS\(자동대조!G2:G,"수동 확인"/);
 
   dash.getRange('A11:B11').setValues([['검토할 원본 알림', '=COUNTIF(원본알림!F2:F, "거래 패턴 미확인")']]);
